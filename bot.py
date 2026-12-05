@@ -3533,6 +3533,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------------------------------------------------------------- admin user management
 import user_admin as _ua
+import tutorial_support
 
 
 def _uadm_back_kb(tg_id: int, extra=None):
@@ -10106,6 +10107,8 @@ def main():
            .write_timeout(15.0)
            .pool_timeout(5.0)
            .build())
+    # آموزش اتصال، پشتیبانی و عضویت اجباری؛ باید قبل از بقیهٔ هندلرها ثبت شود
+    tutorial_support.register(app, show_main_menu=start, menu_globals=globals())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("verify", verify_cmd))
     app.add_handler(CommandHandler("health", health))
