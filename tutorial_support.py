@@ -248,8 +248,6 @@ def _step_view(svc: str, os_key: str, step: int) -> tuple[str, InlineKeyboardMar
 def menu_rows() -> list[list[InlineKeyboardButton]]:
     """ردیف‌های آمادهٔ دکمه برای اضافه کردن به منوی اصلی ربات."""
     rows = [[InlineKeyboardButton("🎓 آموزش اتصال و دانلود نرم‌افزار", callback_data=CB_TUT_HOME)]]
-    if _link("CONNECTIONS_URL"):
-        rows.append([InlineKeyboardButton("📥 دانلود کانکشن‌ها", url=_link("CONNECTIONS_URL"))])
     if _link("SUPPORT_URL"):
         rows.append([InlineKeyboardButton("🆘 پشتیبانی", url=_link("SUPPORT_URL"))])
     if _link("CHANNEL_URL"):
