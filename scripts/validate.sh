@@ -7,7 +7,7 @@ bash -n install.sh update.sh scripts/validate.sh
 
 python3 -m compileall -q .
 python3 -m py_compile \
-  bot.py config.py plans.py storage.py runtime.py app_settings.py restore_manager.py account_notifications.py user_admin.py \
+  bot.py config.py plans.py storage.py runtime.py app_settings.py restore_manager.py account_notifications.py user_admin.py tutorial_support.py \
   services/mikrotik.py services/xui.py services/zarinpal.py
 
 for test_file in \
