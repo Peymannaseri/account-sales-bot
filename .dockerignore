@@ -1,0 +1,17 @@
+.git
+.github
+.venv
+tests
+scripts
+__pycache__
+*.pyc
+.env
+.env.*
+!.env.example
+*.sqlite3
+*.sqlite3-*
+*.db
+*.zip
+*.tar
+data/
+backups/
