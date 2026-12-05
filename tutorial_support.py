@@ -250,6 +250,8 @@ def menu_rows() -> list[list[InlineKeyboardButton]]:
     rows = [[InlineKeyboardButton("🎓 آموزش اتصال و دانلود نرم‌افزار", callback_data=CB_TUT_HOME)]]
     if _link("SUPPORT_URL"):
         rows.append([InlineKeyboardButton("🆘 پشتیبانی", url=_link("SUPPORT_URL"))])
+    if _link("CHANNEL_URL"):
+        rows.append([InlineKeyboardButton("📚 کانال اطلاع‌رسانی", url=_link("CHANNEL_URL"))])
     return rows
 
 
