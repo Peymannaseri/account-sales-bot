@@ -449,6 +449,43 @@ async def safe_edit_text(message, text: str, **kwargs) -> bool:
         raise
 
 
+class _ReplyAsEditMessage:
+    """Wraps a media (photo/document) message: edit_text() sends a new text message instead.
+
+    Telegram refuses edit_text on messages without text ("There is no text in the message
+    to edit"). Admin notices with receipts are photos/documents, so their navigation
+    buttons (admin_user, admin_user_accounts, ...) must reply with a fresh message.
+    """
+    def __init__(self, message):
+        self._m = message
+
+    def __getattr__(self, name):
+        return getattr(self._m, name)
+
+    async def edit_text(self, text, **kwargs):
+        return await self._m.reply_text(text, **kwargs)
+
+
+class _MediaSafeQuery:
+    def __init__(self, query):
+        self._q = query
+        self.message = text_target(query.message)
+
+    def __getattr__(self, name):
+        return getattr(self._q, name)
+
+
+def text_target(message):
+    """Return message itself when it is editable text, else a reply-instead-of-edit wrapper."""
+    if message is not None and (
+        getattr(message, "photo", None) or getattr(message, "document", None)
+        or getattr(message, "video", None) or getattr(message, "animation", None)
+    ):
+        return _ReplyAsEditMessage(message)
+    return message
+
+
+
 async def callback_failure_reply(query, user_id: int):
     """Show a generic failure even when the original callback message cannot be edited."""
     text = "❌ انجام این عملیات با خطا روبه‌رو شد. لطفاً دوباره تلاش کنید."
@@ -3597,6 +3634,7 @@ async def _uadm_disable_account(service: str, tg_id: int, identifier: str, enabl
 
 
 async def _uadm_router(update, context, q, parts):
+    q = _MediaSafeQuery(q)
     if not is_admin(q.from_user.id):
         await safe_callback_answer(q, "دسترسی غیرمجاز", show_alert=True)
         return
@@ -5526,7 +5564,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not is_admin(q.from_user.id):
                 return
             context.user_data.clear()
-            await show_admin_user_detail(q.message, q.from_user.id, int(parts[1]))
+            await show_admin_user_detail(text_target(q.message), q.from_user.id, int(parts[1]))
             return
 
         if parts[0] == "uadm":
@@ -5537,7 +5575,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not is_admin(q.from_user.id):
                 return
             await show_admin_user_accounts(
-                q.message, q.from_user.id, int(parts[1]), int(parts[2])
+                text_target(q.message), q.from_user.id, int(parts[1]), int(parts[2])
             )
             return
 
@@ -10203,4 +10241,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
