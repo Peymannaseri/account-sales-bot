@@ -185,6 +185,7 @@ install_python_runtime() {
     "$INSTALL_DIR/restore_manager.py" \
     "$INSTALL_DIR/account_notifications.py" \
     "$INSTALL_DIR/user_admin.py" \
+    "$INSTALL_DIR/tutorial_support.py" \
     "$INSTALL_DIR/services/mikrotik.py" \
     "$INSTALL_DIR/services/xui.py" \
     "$INSTALL_DIR/services/zarinpal.py"
