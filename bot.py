@@ -8897,41 +8897,6 @@ def _assert_delivery_payment_authorized(payload: dict) -> None:
         raise RuntimeError("مبلغ تأییدشده با سفارش مطابقت ندارد")
 
 
-async def _send_post_purchase_message(context, tg_id: int, payload: dict) -> None:
-    """پیام دعوت دوستان (و دکمهٔ کانکشن‌ها برای OpenVPN) بعد از خرید/تمدید کاربر.
-
-    خطای این پیام هرگز نباید تحویل سفارش را خراب کند.
-    """
-    try:
-        # خرید رایگان مدیر و خرید ریسلر مشمول این پیام نیست
-        if str(payload.get("payment_kind") or "") in {"owner", "reseller_debt"} or is_reseller(tg_id):
-            return
-        parts, rows = [], []
-        if str(payload.get("service") or "") == "openvpn":
-            url = (os.getenv("CONNECTIONS_URL") or "").strip()
-            if url.startswith(("http://", "https://")):
-                rows.append([InlineKeyboardButton("📥 دانلود کانکشن‌ها", url=url)])
-                parts.append("📥 فایل‌های کانکشن را از دکمهٔ زیر دانلود کنید.")
-        if referral_enabled():
-            parts.insert(0, (
-                "🎁 <b>نصف پول بسته‌ات رو پس بگیر!</b>\n\n"
-                "دوستت رو با کد اختصاصیت دعوت کن:\n"
-                f"✅ اون {current_referral_discount_percent()}٪ تخفیف اولین خریدش رو می‌گیره\n"
-                f"✅ تو {current_referral_reward_percent()}٪ مبلغ بسته‌ش رو به کیف پولت می‌گیری\n\n"
-                "📌 کد دعوت بعد از اولین خرید موفقت برات فعال می‌شه.\n\n"
-                "از منوی ربات، «دعوت دوستان» رو بزن و کدت رو بگیر 👇"
-            ))
-            rows.insert(0, [InlineKeyboardButton("🎁 دعوت دوستان", callback_data="menu|referral")])
-        if not parts:
-            return
-        await context.bot.send_message(
-            chat_id=tg_id, text="\n\n".join(parts), parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(rows), disable_web_page_preview=True,
-        )
-    except Exception:
-        logger.warning("post-purchase message failed tg_id=%s", tg_id, exc_info=True)
-
-
 async def _deliver_verified_pending_unlocked(
     authority: str, pending: dict, message, context, *, edit: bool = False,
     delivery_chat_id: int = 0, remove_pending: bool = True,
@@ -9018,8 +8983,6 @@ async def _deliver_verified_pending_unlocked(
         # Keep the recoverable pending row until Telegram confirms delivery. A
         # transient send failure can then replay the journaled result safely.
         (await run_blocking(pop_pending, authority))
-    if bookkeeping_ok:
-        await _send_post_purchase_message(context, tg_id, payload)
     return bookkeeping_ok
 
 
@@ -10166,3 +10129,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
