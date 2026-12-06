@@ -806,6 +806,40 @@ def list_accounts_for_expiry_monitor() -> list[dict]:
         conn.close()
 
 
+def list_accounts_for_cleanup() -> list[dict]:
+    """Every OpenVPN/V2Ray account row (id, owner, identifier, version) for orphan detection."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id,tg_id,service,identifier,updated_at FROM accounts "
+            "WHERE service IN ('openvpn','v2ray') ORDER BY id"
+        ).fetchall()
+        return [
+            {"account_id": int(r["id"]), "tg_id": int(r["tg_id"]), "service": str(r["service"]),
+             "identifier": str(r["identifier"]), "updated_at": str(r["updated_at"])}
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def delete_accounts_if_unchanged(rows: list[dict]) -> int:
+    """Delete the given account rows, but only those not modified since they were read.
+
+    A renewal that landed between the remote check and this call changes updated_at,
+    so that row is left alone. Returns the number of rows actually removed.
+    """
+    removed = 0
+    with _tx(immediate=True) as conn:
+        for row in rows:
+            cur = conn.execute(
+                "DELETE FROM accounts WHERE id=? AND updated_at=?",
+                (int(row["account_id"]), str(row["updated_at"])),
+            )
+            removed += cur.rowcount
+    return removed
+
+
 def claim_account_expiry_notification(
     account_id: int, kind: str, cycle_key: str
 ) -> bool:
