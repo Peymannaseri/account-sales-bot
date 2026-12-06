@@ -1,5 +1,6 @@
 import html
 import asyncio
+import inspect
 import os
 import hashlib
 import shutil
@@ -9944,6 +9945,21 @@ async def _send_scheduled_backup(application, result: dict) -> dict:
     return delivery
 
 
+def _upload_timeout_kwargs(send_fn) -> dict:
+    """Longer Telegram upload timeouts, but only those the given send function accepts."""
+    wanted = {
+        "write_timeout": 180, "read_timeout": 60,
+        "connect_timeout": 30, "pool_timeout": 30,
+    }
+    try:
+        params = inspect.signature(send_fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return wanted
+    return {k: v for k, v in wanted.items() if k in params}
+
+
 async def _send_scheduled_um_backup(application) -> None:
     """Daily MikroTik User Manager backup to every admin; failures are reported, never silent."""
     local_path = ""
@@ -9965,7 +9981,7 @@ async def _send_scheduled_um_backup(application) -> None:
                                 f"نام فایل: <code>{html.escape(filename)}</code>"
                             ),
                             parse_mode="HTML",
-                            write_timeout=180, read_timeout=60, connect_timeout=30, pool_timeout=30,
+                            **_upload_timeout_kwargs(application.bot.send_document),
                         )
                     last_error = None
                     break
