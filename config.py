@@ -138,6 +138,10 @@ AUTO_BACKUP_ENABLED = _env_bool("AUTO_BACKUP_ENABLED", True)
 # The DB-backed admin switch overrides AUTO_BACKUP_ENABLED after first toggle.
 BACKUP_KEEP = _env_int("BACKUP_KEEP", 14, 2, 90)
 
+# Periodic removal of local accounts that were deleted from the servers
+# (0 disables the automatic scan; the /cleanup_accounts command still works).
+ACCOUNT_CLEANUP_INTERVAL_HOURS = _env_int("ACCOUNT_CLEANUP_INTERVAL_HOURS", 72, 0, 24 * 90)
+
 _DEFAULT_MAINTENANCE_MESSAGE = (
     "🛠 ربات در حال بروزرسانی/تعمیرات است. مشاهده اکانت‌ها و پرداخت‌های در انتظار فعال است، "
     "اما خرید یا تمدید جدید موقتاً متوقف شده است."
