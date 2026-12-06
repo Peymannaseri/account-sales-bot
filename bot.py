@@ -33,7 +33,7 @@ from config import (
     PERF_SLOW_SECONDS, BOT_RATE_LIMIT_WINDOW_SECONDS, BOT_RATE_LIMIT_MAX_ACTIONS,
     BOT_DUPLICATE_CALLBACK_COOLDOWN, HEARTBEAT_INTERVAL_SECONDS,
     HEALTH_PROBE_INTERVAL_SECONDS, WATCHDOG_ENABLED, WATCHDOG_STALE_SECONDS,
-    BACKUP_KEEP, MAINTENANCE_MESSAGE,
+    BACKUP_KEEP, MAINTENANCE_MESSAGE, ACCOUNT_CLEANUP_INTERVAL_HOURS,
 )
 from app_settings import (
     APP_SETTINGS, APP_TIMEZONE,
@@ -88,9 +88,11 @@ from storage import (
     mark_fulfillment_provisioned, mark_fulfillment_completed,
     list_incomplete_fulfillments, admin_cleanup_overview, admin_cleanup_apply,
     list_accounts_for_expiry_monitor,
+    list_accounts_for_cleanup, delete_accounts_if_unchanged,
     claim_account_expiry_notification,
     mark_account_expiry_notification_sent,
 )
+import account_cleanup
 from services import mikrotik
 from services.xui import XUIClient
 from services.zarinpal import (
@@ -9855,6 +9857,138 @@ async def _account_expiry_monitor_loop(application, wake: asyncio.Event):
             await asyncio.sleep(60)
 
 
+# ───────────────────── Orphan account cleanup ─────────────────────
+# Removes local account rows whose user/client no longer exists on the server
+# (deleted by hand on MikroTik User Manager or 3x-ui). Never touches the servers.
+
+async def _find_missing_openvpn(rows: list[dict]) -> list[dict]:
+    names = await run_blocking_retry(mikrotik.list_user_names, retries=0, _lane="mikrotik")
+    if not names:
+        # An empty User Manager is far more likely a wrong/blocked router than a real wipe.
+        raise RuntimeError("User Manager returned no users")
+    index = account_cleanup.openvpn_name_index(names)
+    return [r for r in rows if not account_cleanup.openvpn_exists(r["identifier"], index)]
+
+
+async def _find_missing_v2ray(rows: list[dict]) -> list[dict]:
+    xui = XUIClient()
+    # Canary: if the panel itself is unreachable, "not found" answers can't be trusted.
+    await run_blocking_retry(xui.healthcheck, retries=0, _lane="xui")
+    missing = []
+    for row in rows:
+        exists = await run_blocking_retry(xui.client_exists, row["identifier"], retries=0, _lane="xui")
+        if not exists:
+            missing.append(row)
+        await asyncio.sleep(0)
+    return missing
+
+
+async def _run_account_cleanup(*, dry_run: bool = False) -> dict:
+    result = {"removed": 0, "recent_skipped": 0, "services": {}, "restore_paused": False, "dry_run": dry_run}
+    if _DATABASE_RESTORE_IN_PROGRESS.is_set():
+        result["restore_paused"] = True
+        return result
+    rows = await run_blocking(list_accounts_for_cleanup, _lane="db")
+    to_delete = []
+    for service, finder in (("openvpn", _find_missing_openvpn), ("v2ray", _find_missing_v2ray)):
+        svc_rows = [r for r in rows if r["service"] == service]
+        info = {"total": len(svc_rows), "missing": 0, "status": "ok"}
+        result["services"][service] = info
+        if not svc_rows:
+            info["status"] = "empty"
+            continue
+        candidates, recent = account_cleanup.split_recent(svc_rows)
+        result["recent_skipped"] += len(recent)
+        try:
+            missing = await finder(candidates) if candidates else []
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            info["status"] = "error"
+            logger.warning("account cleanup skipped service=%s error=%s", service, type(exc).__name__)
+            continue
+        info["missing"] = len(missing)
+        if not account_cleanup.guard_ratio(len(svc_rows), len(missing)):
+            info["status"] = "guard"
+            logger.warning(
+                "account cleanup refused service=%s: %d of %d accounts look missing",
+                service, len(missing), len(svc_rows),
+            )
+            continue
+        to_delete.extend(missing)
+    if to_delete and not dry_run and not _DATABASE_RESTORE_IN_PROGRESS.is_set():
+        result["removed"] = await run_blocking(delete_accounts_if_unchanged, to_delete, _lane="db")
+    elif dry_run:
+        result["removed"] = len(to_delete)
+    logger.info("account cleanup completed summary=%s", result)
+    return result
+
+
+def _account_cleanup_summary(result: dict) -> str:
+    if result.get("restore_paused"):
+        return "⏸ بازیابی دیتابیس در حال انجام است؛ پاکسازی بعداً اجرا می‌شود."
+    labels = {"openvpn": "OpenVPN", "v2ray": "V2Ray"}
+    notes = {
+        "error": "⚠️ اتصال به سرور ناموفق بود؛ دست نخورد",
+        "guard": "⚠️ تعداد حساب‌های ناموجود غیرعادی بود؛ برای ایمنی دست نخورد",
+    }
+    lines = ["🧹 <b>پاکسازی حساب‌های حذف‌شده از سرور</b>", ""]
+    for service, info in result["services"].items():
+        line = f"• {labels[service]}: {info['total']} حساب بررسی شد"
+        if info["status"] in notes:
+            line += f" — {notes[info['status']]}"
+        else:
+            line += f"، {info['missing']} مورد روی سرور وجود نداشت"
+        lines.append(line)
+    verb = "قابل حذف است" if result.get("dry_run") else "از لیست حذف شد"
+    lines.append(f"\n<b>{result['removed']}</b> حساب {verb}.")
+    if result["recent_skipped"]:
+        lines.append(f"({result['recent_skipped']} حساب تازه‌تغییرکرده برای ایمنی رد شد.)")
+    return admin_rtl_text("\n".join(lines))
+
+
+async def cleanup_accounts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/cleanup_accounts [check] — admin only. 'check' only reports, without deleting."""
+    if not is_admin(update.effective_user.id):
+        return
+    dry_run = bool(context.args) and context.args[0].strip().lower() in {"check", "dry", "preview"}
+    status = await update.message.reply_text("⏳ در حال بررسی حساب‌ها روی سرورها...")
+    try:
+        async with _background_data_activity():
+            result = await _run_account_cleanup(dry_run=dry_run)
+    except Exception as exc:
+        logger.exception("manual account cleanup failed: %s", exc)
+        await status.edit_text("❌ پاکسازی کامل نشد. جزئیات در لاگ ثبت شد.")
+        return
+    await status.edit_text(_account_cleanup_summary(result), parse_mode="HTML")
+
+
+async def _account_cleanup_loop(application):
+    interval_hours = int(ACCOUNT_CLEANUP_INTERVAL_HOURS)
+    if interval_hours <= 0:
+        logger.info("automatic account cleanup disabled")
+        return
+    await asyncio.sleep(600)  # let the bot settle after start-up
+    while True:
+        try:
+            async with _background_data_activity():
+                result = await _run_account_cleanup()
+            if result.get("removed"):
+                for admin_id in effective_admin_ids():
+                    try:
+                        await application.bot.send_message(
+                            chat_id=int(admin_id), text=_account_cleanup_summary(result), parse_mode="HTML",
+                        )
+                    except Exception as exc:
+                        logger.warning("cleanup report to admin failed error=%s", type(exc).__name__)
+            await asyncio.sleep(interval_hours * 3600)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("account cleanup cycle failed: %s", exc)
+            await asyncio.sleep(3600)
+
+
 def _wake_backup_scheduler():
     wake = _BACKUP_SCHEDULER_WAKE
     if wake is not None:
@@ -10201,6 +10335,9 @@ async def post_init(application):
         _account_expiry_monitor_loop(application, _ACCOUNT_EXPIRY_MONITOR_WAKE),
         name="account-expiry-monitor",
     ))
+    tasks.append(asyncio.create_task(
+        _account_cleanup_loop(application), name="account-cleanup",
+    ))
     for task in tasks:
         task.add_done_callback(
             lambda done: logger.error(
@@ -10267,6 +10404,7 @@ def main():
     app.add_handler(CommandHandler("verify", verify_cmd))
     app.add_handler(CommandHandler("health", health))
     app.add_handler(CommandHandler("linkuser", admin_link_user))
+    app.add_handler(CommandHandler("cleanup_accounts", cleanup_accounts_command))
     app.add_handler(CallbackQueryHandler(callback_router))
     app.add_handler(CommandHandler("admin2", second_admin_command))
     app.add_handler(MessageHandler(filters.CONTACT, contact_router))
