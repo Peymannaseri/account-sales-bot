@@ -7,7 +7,7 @@ bash -n install.sh update.sh scripts/validate.sh
 
 python3 -m compileall -q .
 python3 -m py_compile \
-  bot.py config.py plans.py storage.py runtime.py app_settings.py restore_manager.py account_notifications.py user_admin.py tutorial_support.py \
+  bot.py config.py plans.py storage.py runtime.py app_settings.py restore_manager.py account_notifications.py user_admin.py tutorial_support.py account_cleanup.py \
   services/mikrotik.py services/xui.py services/zarinpal.py
 
 for test_file in \
@@ -24,6 +24,7 @@ for test_file in \
   test_restore.py \
   test_broadcast.py \
   test_features_v15.py \
+  test_account_cleanup.py \
   test_public_release.py
 do
   python3 -m unittest discover -s tests -p "$test_file"
