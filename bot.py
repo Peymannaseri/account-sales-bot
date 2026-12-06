@@ -9948,9 +9948,12 @@ async def _send_scheduled_um_backup(application) -> None:
     """Daily MikroTik User Manager backup to every admin; failures are reported, never silent."""
     local_path = ""
     try:
-        local_path = await run_blocking(mikrotik.create_and_download_um_backup, _lane="backup")
+        local_path = await asyncio.wait_for(
+            run_blocking(mikrotik.create_and_download_um_backup, _lane="backup"), timeout=300
+        )
         filename = os.path.basename(local_path)
         for admin_id in effective_admin_ids():
+            last_error = None
             for attempt in range(3):
                 try:
                     with open(local_path, "rb") as fp:
@@ -9962,19 +9965,42 @@ async def _send_scheduled_um_backup(application) -> None:
                                 f"نام فایل: <code>{html.escape(filename)}</code>"
                             ),
                             parse_mode="HTML",
+                            write_timeout=180, read_timeout=60, connect_timeout=30, pool_timeout=30,
                         )
+                    last_error = None
                     break
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    last_error = exc
                     logger.warning(
-                        "scheduled UM backup delivery failed admin=%s attempt=%d error=%s",
-                        admin_id, attempt + 1, type(exc).__name__,
+                        "scheduled UM backup delivery failed admin=%s attempt=%d error=%s: %s",
+                        admin_id, attempt + 1, type(exc).__name__, exc,
                     )
                     if attempt < 2:
-                        await asyncio.sleep(2 ** attempt)
+                        await asyncio.sleep(2 ** attempt * 5)
+            if last_error is not None:
+                try:
+                    await application.bot.send_message(
+                        chat_id=int(admin_id),
+                        text=("⚠️ بکاپ User Manager ساخته شد ولی ارسال فایل ناموفق بود:\n"
+                              f"{type(last_error).__name__}: {str(last_error)[:300]}\n"
+                              "از «بکاپ و بازیابی ← دانلود بکاپ میکروتیک» دستی بگیرید."),
+                    )
+                except Exception:
+                    pass
     except asyncio.CancelledError:
         raise
+    except asyncio.TimeoutError:
+        logger.warning("scheduled User Manager backup timed out after 300s")
+        for admin_id in effective_admin_ids():
+            try:
+                await application.bot.send_message(
+                    chat_id=int(admin_id),
+                    text="⚠️ بکاپ خودکار User Manager بیش از ۵ دقیقه طول کشید و متوقف شد.",
+                )
+            except Exception:
+                pass
     except Exception as exc:
         logger.warning("scheduled User Manager backup failed: %s", exc)
         for admin_id in effective_admin_ids():
@@ -10241,3 +10267,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
