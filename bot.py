@@ -9978,7 +9978,7 @@ async def _send_scheduled_um_backup(application) -> None:
                         admin_id, attempt + 1, type(exc).__name__, exc,
                     )
                     if attempt < 2:
-                        await asyncio.sleep(2 ** attempt * 5)
+                        await asyncio.sleep(2 ** attempt)
             if last_error is not None:
                 try:
                     await application.bot.send_message(
@@ -10267,3 +10267,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
