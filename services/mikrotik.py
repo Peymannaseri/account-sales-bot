@@ -310,6 +310,21 @@ def _find_user_and_password(api, username: str):
     return None, None
 
 
+def list_user_names() -> set[str]:
+    """Every user name currently defined in User Manager (one connection, one query).
+
+    Raises on any connection/API problem so callers never mistake an outage for
+    "all users were deleted".
+    """
+    pool, api = connect_mikrotik(settings_snapshot())
+    try:
+        rows = api.get_resource("/user-manager/user").get()
+        rows = rows if isinstance(rows, list) else ([rows] if rows else [])
+        return {str(r.get("name", "")).strip() for r in rows if isinstance(r, dict) and str(r.get("name", "")).strip()}
+    finally:
+        pool.disconnect()
+
+
 def _parse_dt(value: str):
     if not value:
         return None
