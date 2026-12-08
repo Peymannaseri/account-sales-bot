@@ -48,6 +48,7 @@ from app_settings import (
     referral_enabled, wallet_enabled, set_referral_enabled, set_wallet_enabled,
     initialize_runtime_settings,
 )
+import discount_codes
 from account_notifications import classify_openvpn_status, classify_v2ray_status
 from plans import (
     TEST_PLAN, price_rial, gb_to_bytes, plan_snapshot, plans_for, refresh_plans,
@@ -629,6 +630,8 @@ def _maintenance_blocks_callback(data: str) -> bool:
     if parts[0] == "plan":
         return True
     if parts[0] == "ref":
+        return True
+    if parts[0] == "cp":
         return True
     if parts[0] in {"acct", "myact"} and len(parts) >= 2 and parts[1] == "renew":
         return True
@@ -1840,6 +1843,7 @@ async def show_admin_marketing_menu(message, admin_tg_id: int):
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("🎁 تنظیمات معرفی", callback_data="admin_referral_settings")],
+            [InlineKeyboardButton("🏷 کدهای تخفیف", callback_data="admin_dc|list|0")],
             [InlineKeyboardButton("💰 تنظیمات کیف پول", callback_data="admin_wallet_settings")],
             [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_settings_menu")],
         ]),
@@ -2801,6 +2805,107 @@ def _plan_draft_summary(draft: dict) -> str:
     return text
 
 
+_DC_PAGE_SIZE = 6
+_DC_FIELD_LABELS = {
+    "percent": "درصد تخفیف",
+    "max_uses": "حداکثر تعداد استفاده (۰ = نامحدود)",
+    "per_user": "حداکثر استفاده برای هر کاربر (۰ = نامحدود)",
+    "max_discount": "سقف مبلغ تخفیف به تومان (۰ = بدون سقف)",
+    "min_price": "حداقل قیمت بسته به تومان (۰ = بدون حداقل)",
+    "expiry": "انقضا (تعداد روز از امروز، تاریخ میلادی مثل 2026-12-31، یا ۰ برای بدون انقضا)",
+}
+_DC_CANCEL_BACK = "admin_dc|list|0"
+
+
+async def show_admin_discount_codes(message, admin_tg_id: int, page: int = 0):
+    if not is_admin(admin_tg_id):
+        return
+    page = max(int(page), 0)
+    rows, total = await run_blocking(discount_codes.list_codes, page * _DC_PAGE_SIZE, _DC_PAGE_SIZE)
+    last = max((total - 1) // _DC_PAGE_SIZE, 0) if total else 0
+    if page > last:
+        page = last
+        rows, total = await run_blocking(discount_codes.list_codes, page * _DC_PAGE_SIZE, _DC_PAGE_SIZE)
+    text = (
+        "🏷 <b>کدهای تخفیف</b>\n\n"
+        f"تعداد کل: <b>{total}</b>\n"
+        "هر کد را برای مشاهده و ویرایش انتخاب کنید."
+        if total else
+        "🏷 <b>کدهای تخفیف</b>\n\nهنوز کدی ساخته نشده است."
+    )
+    keyboard = [[InlineKeyboardButton(discount_codes.describe(r), callback_data=f"admin_dc|view|{int(r['id'])}")] for r in rows]
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"admin_dc|list|{page - 1}"))
+    if page < last:
+        nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"admin_dc|list|{page + 1}"))
+    if nav:
+        keyboard.append(nav)
+    keyboard.append([InlineKeyboardButton("➕ ایجاد کد جدید", callback_data="admin_dc|new")])
+    keyboard.append([InlineKeyboardButton("🔙 بازگشت", callback_data="admin_marketing_menu")])
+    await message.edit_text(admin_rtl_text(text), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def show_admin_discount_code(message, admin_tg_id: int, code_id: int):
+    if not is_admin(admin_tg_id):
+        return
+    row = await run_blocking(discount_codes.get_code, code_id)
+    if not row:
+        await show_admin_discount_codes(message, admin_tg_id)
+        return
+    usage = await run_blocking(discount_codes.usage_summary, code_id)
+    cap = int(row["max_uses"])
+    per_user = int(row["per_user_limit"])
+    text = (
+        f"🏷 <b>کد تخفیف</b> <code>{html.escape(row['code'])}</code>\n\n"
+        f"وضعیت: <b>{'✅ فعال' if row['active'] else '⛔ غیرفعال'}</b>\n"
+        f"درصد تخفیف: <b>{int(row['percent'])}٪</b>\n"
+        f"قابل استفاده برای: <b>{discount_codes.SCOPE_LABELS.get(row['scope'], row['scope'])}</b>\n"
+        f"سرویس: <b>{discount_codes.SERVICE_LABELS.get(row['service'], row['service'])}</b>\n"
+        f"انقضا: <b>{html.escape(discount_codes.format_expiry(row['expires_at']))}</b>\n"
+        f"تعداد استفاده: <b>{int(row['used_count'])} / {cap if cap else 'نامحدود'}</b>\n"
+        f"سقف استفاده هر کاربر: <b>{per_user if per_user else 'نامحدود'}</b>\n"
+        f"سقف مبلغ تخفیف: <b>{int(row['max_discount_toman']):,} تومان</b>\n"
+        f"حداقل قیمت بسته: <b>{int(row['min_price_toman']):,} تومان</b>\n\n"
+        f"👥 کاربران استفاده‌کننده: <b>{usage['users']}</b>\n"
+        f"💸 مجموع تخفیف داده‌شده: <b>{usage['total_discount_toman']:,} تومان</b>"
+    )
+    cid = int(row["id"])
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("⛔ غیرفعال کردن" if row["active"] else "✅ فعال کردن", callback_data=f"admin_dc|tog|{cid}")],
+        [InlineKeyboardButton("✏️ درصد", callback_data=f"admin_dc|edit|{cid}|percent"),
+         InlineKeyboardButton("✏️ انقضا", callback_data=f"admin_dc|edit|{cid}|expiry")],
+        [InlineKeyboardButton("🎯 نوع استفاده (خرید/تمدید)", callback_data=f"admin_dc|pick|{cid}|scope")],
+        [InlineKeyboardButton("🧩 سرویس مجاز", callback_data=f"admin_dc|pick|{cid}|service")],
+        [InlineKeyboardButton("✏️ سقف کل استفاده", callback_data=f"admin_dc|edit|{cid}|max_uses"),
+         InlineKeyboardButton("✏️ سقف هر کاربر", callback_data=f"admin_dc|edit|{cid}|per_user")],
+        [InlineKeyboardButton("✏️ سقف مبلغ تخفیف", callback_data=f"admin_dc|edit|{cid}|max_discount"),
+         InlineKeyboardButton("✏️ حداقل قیمت", callback_data=f"admin_dc|edit|{cid}|min_price")],
+        [InlineKeyboardButton("🗑 حذف کد", callback_data=f"admin_dc|del|{cid}")],
+        [InlineKeyboardButton("🔙 فهرست کدها", callback_data=_DC_CANCEL_BACK)],
+    ])
+    await message.edit_text(admin_rtl_text(text), parse_mode="HTML", reply_markup=markup)
+
+
+_DC_NEW_PROMPTS = {
+    "code": "🏷 <b>کد جدید</b>\n\nمتن کد را ارسال کنید (۳ تا ۳۲ کاراکتر، حروف انگلیسی، عدد، - و _). مثال: <code>NOROOZ</code>",
+    "percent": "درصد تخفیف را ارسال کنید (عدد بین 1 تا 100):",
+    "expiry": "زمان انقضا را ارسال کنید:\nتعداد روز از امروز (مثلاً <code>30</code>)، تاریخ میلادی (مثلاً <code>2026-12-31</code>) یا <code>0</code> برای بدون انقضا.",
+    "max_uses": "حداکثر تعداد کل استفاده از این کد؟ (عدد؛ <code>0</code> = نامحدود)",
+    "per_user": "هر کاربر حداکثر چند بار می‌تواند از این کد استفاده کند؟ (عدد؛ <code>1</code> = یک بار، <code>0</code> = نامحدود)",
+}
+
+
+async def _dc_new_ask(message, context, step: str, *, edit: bool):
+    context.user_data["awaiting"] = {"kind": "admin_dc_new", "step": step}
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data=_DC_CANCEL_BACK)]])
+    text = admin_rtl_text(_DC_NEW_PROMPTS[step])
+    if edit and hasattr(message, "edit_text"):
+        await message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    else:
+        await message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
 async def show_admin_referral_settings(message, admin_tg_id: int):
     if not is_admin(admin_tg_id):
         return
@@ -3303,7 +3408,7 @@ async def show_admin_user_transactions(message, admin_tg_id: int, user_tg_id: in
         text += "تراکنشی ثبت نشده است."
     for tx in rows:
         action = "خرید" if tx.get("action") == "buy" else "تمدید"
-        amount = max(int(tx.get("base_price_toman") or 0)-int(tx.get("referral_discount_toman") or 0), 0)
+        amount = max(int(tx.get("base_price_toman") or 0)-int(tx.get("referral_discount_toman") or 0)-int(tx.get("coupon_discount_toman") or 0), 0)
         text += f"• {action} {html.escape(SERVICE_LABEL.get(str(tx.get('service')), str(tx.get('service'))))} — <b>{amount:,} تومان</b> — {_format_tx_time(str(tx.get('created_at') or ''))}\n"
     await message.edit_text(text, parse_mode="HTML", reply_markup=admin_user_tx_keyboard(user_tg_id, page, total, page_size))
 
@@ -5289,6 +5394,103 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+        if parts[0] == "admin_dc" and len(parts) >= 2:
+            uid = q.from_user.id
+            if not is_admin(uid):
+                return
+            sub = parts[1]
+            if sub != "nscope":
+                context.user_data.pop("awaiting", None)
+            if sub == "list":
+                context.user_data.pop("dc_draft", None)
+                await show_admin_discount_codes(q.message, uid, int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0)
+                return
+            if sub == "new":
+                context.user_data["dc_draft"] = {}
+                await _dc_new_ask(q.message, context, "code", edit=True)
+                return
+            if sub == "nscope" and len(parts) == 3 and parts[2] in discount_codes.SCOPES:
+                draft = dict(context.user_data.get("dc_draft") or {})
+                if not draft.get("code") or not draft.get("percent"):
+                    await show_admin_discount_codes(q.message, uid)
+                    return
+                draft["scope"] = parts[2]
+                context.user_data["dc_draft"] = draft
+                await _dc_new_ask(q.message, context, "expiry", edit=True)
+                return
+            cid = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            if sub == "view":
+                await show_admin_discount_code(q.message, uid, cid)
+                return
+            if sub == "tog":
+                row = await run_blocking(discount_codes.get_code, cid)
+                if row:
+                    await run_blocking(discount_codes.set_active, cid, not row["active"])
+                    await run_blocking(
+                        record_admin_audit, admin_tg_id=uid, action="discount_code_toggled",
+                        after={"code": row["code"], "active": not row["active"]},
+                    )
+                await show_admin_discount_code(q.message, uid, cid)
+                return
+            if sub == "edit" and len(parts) == 4 and parts[3] in _DC_FIELD_LABELS:
+                context.user_data["awaiting"] = {"kind": "admin_dc_edit", "id": cid, "field": parts[3]}
+                await q.message.edit_text(
+                    admin_rtl_text(f"✏️ <b>{_DC_FIELD_LABELS[parts[3]]}</b>\n\nمقدار جدید را ارسال کنید:"),
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data=f"admin_dc|view|{cid}")]]),
+                )
+                return
+            if sub == "pick" and len(parts) == 4 and parts[3] in {"scope", "service"}:
+                if parts[3] == "scope":
+                    options = discount_codes.SCOPE_LABELS
+                    title = "🎯 این کد برای چه چیزی قابل استفاده باشد؟"
+                else:
+                    options = discount_codes.SERVICE_LABELS
+                    title = "🧩 این کد برای کدام سرویس معتبر باشد؟"
+                keyboard = [
+                    [InlineKeyboardButton(label, callback_data=f"admin_dc|set|{cid}|{parts[3]}|{value or 'all'}")]
+                    for value, label in options.items()
+                ]
+                keyboard.append([InlineKeyboardButton("🔙 بازگشت", callback_data=f"admin_dc|view|{cid}")])
+                await q.message.edit_text(title, reply_markup=InlineKeyboardMarkup(keyboard))
+                return
+            if sub == "set" and len(parts) == 5 and parts[3] in {"scope", "service"}:
+                value = "" if parts[4] == "all" else parts[4]
+                try:
+                    await run_blocking(discount_codes.update_choice, cid, parts[3], value)
+                except discount_codes.DiscountError:
+                    pass
+                await show_admin_discount_code(q.message, uid, cid)
+                return
+            if sub == "del":
+                row = await run_blocking(discount_codes.get_code, cid)
+                if not row:
+                    await show_admin_discount_codes(q.message, uid)
+                    return
+                await q.message.edit_text(
+                    admin_rtl_text(
+                        f"⚠️ کد <code>{html.escape(row['code'])}</code> حذف شود؟\n"
+                        "سوابق استفاده‌های قبلی در تراکنش‌ها باقی می‌ماند."
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🗑 بله، حذف شود", callback_data=f"admin_dc|delok|{cid}")],
+                        [InlineKeyboardButton("❌ انصراف", callback_data=f"admin_dc|view|{cid}")],
+                    ]),
+                )
+                return
+            if sub == "delok":
+                row = await run_blocking(discount_codes.get_code, cid)
+                if row and await run_blocking(discount_codes.delete_code, cid):
+                    await run_blocking(
+                        record_admin_audit, admin_tg_id=uid, action="discount_code_deleted",
+                        before={"code": row["code"], "percent": row["percent"]},
+                    )
+                await show_admin_discount_codes(q.message, uid)
+                return
+            await show_admin_discount_codes(q.message, uid)
+            return
+
         if data == "admin_referral_settings":
             if not is_admin(q.from_user.id):
                 return
@@ -6165,6 +6367,33 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.message.edit_text(f"✍️ {label} را ارسال کنید:", reply_markup=back_service(service))
             return
 
+        if parts[0] == "cp" and len(parts) == 5 and parts[1] in {"h", "s"}:
+            uid = q.from_user.id
+            cp_action, cp_service, cp_plan = parts[2], parts[3], parts[4]
+            if cp_action not in {"buy", "renew"} or cp_plan not in plans_for(cp_service):
+                await safe_edit_text(
+                    q.message, "⚠️ این مرحله منقضی شده است؛ بسته را دوباره انتخاب کنید.",
+                    reply_markup=await main_menu_keyboard(uid),
+                )
+                return
+            if parts[1] == "h":
+                context.user_data["awaiting"] = {
+                    "kind": "coupon_code", "action": cp_action,
+                    "service": cp_service, "plan_key": cp_plan,
+                }
+                await safe_edit_text(
+                    q.message, "🏷 کد تخفیف را ارسال کنید:",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                        "➡️ ادامه بدون کد", callback_data=f"cp|s|{cp_action}|{cp_service}|{cp_plan}"
+                    )]]),
+                )
+                return
+            # "s": continue (with the code already stored in the session, if any).
+            context.user_data.pop("awaiting", None)
+            context.user_data["coupon_asked"] = f"{cp_action}|{cp_service}|{cp_plan}"
+            data = f"plan|{cp_action}|{cp_service}|{cp_plan}"
+            parts = data.split("|")
+
         if parts[0] == "plan" and len(parts) == 4:
             action, service, plan_key = parts[1], parts[2], parts[3]
             if not service_sales_enabled(service):
@@ -6175,6 +6404,27 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             identifier = context.user_data.get("selected_identifier", "") if action == "renew" else ""
             if action == "renew" and not identifier:
                 raise RuntimeError("اکانت برای تمدید انتخاب نشده است")
+
+            # Optional step: "do you have a discount code?" (new purchases and renewals).
+            _plan_ref = f"{action}|{service}|{plan_key}"
+            _coupon_asked = context.user_data.pop("coupon_asked", None) == _plan_ref
+            if (
+                not _coupon_asked
+                and not _coupon_code_in_session(context)
+                and not is_admin(q.from_user.id)
+                and not is_reseller(q.from_user.id)
+                and (await run_blocking(discount_codes.has_usable_code, action))
+            ):
+                await q.message.edit_text(
+                    "🏷 <b>کد تخفیف دارید؟</b>\n\nاگر کد تخفیف دارید، قبل از پرداخت ثبت کنید.",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🏷 ثبت کد تخفیف", callback_data=f"cp|h|{_plan_ref}")],
+                        [InlineKeyboardButton("➡️ ادامه بدون کد", callback_data=f"cp|s|{_plan_ref}")],
+                        [InlineKeyboardButton("🔙 منوی اصلی", callback_data="home")],
+                    ]),
+                )
+                return
 
             if (
                 action == "buy"
@@ -7495,6 +7745,116 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if awaiting.get("kind") == "admin_dc_new":
+        uid = update.effective_user.id
+        if not is_admin(uid):
+            return
+        step = str(awaiting.get("step") or "")
+        draft = dict(context.user_data.get("dc_draft") or {})
+        try:
+            if step == "code":
+                code = discount_codes.normalize_code(value)
+                if not code:
+                    raise discount_codes.DiscountError(
+                        "کد باید ۳ تا ۳۲ کاراکتر و فقط شامل حروف انگلیسی، عدد، - و _ باشد."
+                    )
+                if await run_blocking(discount_codes.find_code, code):
+                    raise discount_codes.DiscountError("این کد قبلاً ثبت شده است.")
+                draft["code"] = code
+                next_step = "percent"
+            elif step == "percent":
+                draft["percent"] = discount_codes.parse_int(value, minimum=1, maximum=100)
+                next_step = "scope"
+            elif step == "expiry":
+                draft["expires_at"] = discount_codes.parse_expiry(value)
+                next_step = "max_uses"
+            elif step == "max_uses":
+                draft["max_uses"] = discount_codes.parse_int(value, minimum=0, maximum=10_000_000)
+                next_step = "per_user"
+            elif step == "per_user":
+                draft["per_user_limit"] = discount_codes.parse_int(value, minimum=0, maximum=10_000)
+                next_step = ""
+            else:
+                await update.message.reply_text("⚠️ این مرحله منقضی شده است.")
+                return
+        except discount_codes.DiscountError as exc:
+            context.user_data["awaiting"] = awaiting
+            await update.message.reply_text(
+                f"❌ {exc}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data=_DC_CANCEL_BACK)]]),
+            )
+            return
+        context.user_data["dc_draft"] = draft
+        if next_step == "scope":
+            await update.message.reply_text(
+                "🎯 این کد برای چه چیزی قابل استفاده باشد؟",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton(label, callback_data=f"admin_dc|nscope|{key}")]
+                     for key, label in discount_codes.SCOPE_LABELS.items()]
+                    + [[InlineKeyboardButton("❌ انصراف", callback_data=_DC_CANCEL_BACK)]]
+                ),
+            )
+            return
+        if next_step:
+            await _dc_new_ask(update.message, context, next_step, edit=False)
+            return
+        try:
+            created = await run_blocking(
+                lambda: discount_codes.create_code(
+                    code=draft["code"], percent=int(draft["percent"]), scope=str(draft["scope"]),
+                    expires_at=str(draft.get("expires_at") or ""),
+                    max_uses=int(draft.get("max_uses") or 0),
+                    per_user_limit=int(draft.get("per_user_limit") or 0),
+                    created_by=uid,
+                )
+            )
+        except (discount_codes.DiscountError, KeyError) as exc:
+            context.user_data.pop("dc_draft", None)
+            await update.message.reply_text(
+                f"❌ ساخت کد انجام نشد: {exc}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 کدهای تخفیف", callback_data=_DC_CANCEL_BACK)]]),
+            )
+            return
+        context.user_data.pop("dc_draft", None)
+        await run_blocking(
+            record_admin_audit, admin_tg_id=uid, action="discount_code_created",
+            after={"code": created["code"], "percent": created["percent"], "scope": created["scope"]},
+        )
+        await update.message.reply_text(
+            f"✅ کد <code>{html.escape(created['code'])}</code> با {int(created['percent'])}٪ تخفیف ساخته شد.\n"
+            "سقف مبلغ، حداقل قیمت و سرویس مجاز را از صفحه همین کد می‌توانید تنظیم کنید.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏷 مشاهده کد", callback_data=f"admin_dc|view|{int(created['id'])}")]]),
+        )
+        return
+
+    if awaiting.get("kind") == "admin_dc_edit":
+        uid = update.effective_user.id
+        if not is_admin(uid):
+            return
+        cid = int(awaiting.get("id") or 0)
+        field = str(awaiting.get("field") or "")
+        back = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به کد", callback_data=f"admin_dc|view|{cid}")]])
+        try:
+            if field == "expiry":
+                ok = await run_blocking(discount_codes.update_expiry, cid, discount_codes.parse_expiry(value))
+            elif field in {"percent", "max_uses", "per_user", "max_discount", "min_price"}:
+                _, lo, hi = discount_codes._EDITABLE[field]
+                ok = await run_blocking(
+                    discount_codes.update_number, cid, field,
+                    discount_codes.parse_int(value, minimum=lo, maximum=hi),
+                )
+            else:
+                ok = False
+        except discount_codes.DiscountError as exc:
+            context.user_data["awaiting"] = awaiting
+            await update.message.reply_text(f"❌ {exc}", reply_markup=back)
+            return
+        await update.message.reply_text(
+            "✅ ذخیره شد." if ok else "⚠️ کد پیدا نشد.", reply_markup=back,
+        )
+        return
+
     if awaiting.get("kind") == "admin_referral_percent":
         if not is_admin(update.effective_user.id):
             return
@@ -7771,6 +8131,53 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("❌ انصراف", callback_data=f"admin_plan_view|{service}|{admin_plan_ref(plan_key, service)}")],
             ]),
         )
+        return
+
+    # Discount code entry (new purchase or renewal).
+    if awaiting.get("kind") == "coupon_code":
+        tg_id = update.effective_user.id
+        try:
+            c_action = str(awaiting.get("action") or "")
+            c_service = str(awaiting.get("service") or "")
+            c_plan = str(awaiting.get("plan_key") or "")
+            if c_action not in {"buy", "renew"} or c_plan not in plans_for(c_service):
+                await update.message.reply_text(
+                    "⚠️ این مرحله منقضی شده است؛ بسته را دوباره انتخاب کنید.",
+                    reply_markup=await main_menu_keyboard(tg_id),
+                )
+                return
+            price = int(plans_for(c_service)[c_plan]["price_toman"])
+            checked = await run_blocking(
+                discount_codes.validate, value,
+                tg_id=tg_id, action=c_action, service=c_service, price_toman=price,
+            )
+            c_ref = f"{c_action}|{c_service}|{c_plan}"
+            if not checked["ok"]:
+                context.user_data["awaiting"] = awaiting
+                await update.message.reply_text(
+                    f"❌ {checked['error']}\nکد دیگری ارسال کنید یا بدون کد ادامه دهید.",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                        "➡️ ادامه بدون کد", callback_data=f"cp|s|{c_ref}"
+                    )]]),
+                )
+                return
+            row = checked["code"]
+            context.user_data["coupon"] = {"code": row["code"], "ts": time.time()}
+            await update.message.reply_text(
+                f"✅ کد <code>{html.escape(row['code'])}</code> ثبت شد: "
+                f"<b>{int(row['percent'])}٪ تخفیف</b>\n"
+                "مبلغ تخفیف در خلاصه سفارش نمایش داده می‌شود.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                    "✅ ادامه خرید", callback_data=f"cp|s|{c_ref}"
+                )]]),
+            )
+        except Exception:
+            logger.exception("coupon code entry error")
+            await update.message.reply_text(
+                "❌ انجام این عملیات با خطا روبه‌رو شد. لطفاً دوباره تلاش کنید.",
+                reply_markup=await main_menu_keyboard(tg_id),
+            )
         return
 
     # First-purchase referral code entry.
@@ -8284,6 +8691,19 @@ async def finalize_successful_order(payload: dict):
         financial_result = await run_blocking(charge_reseller_order, payload, _lane="db")
     # v1.8 admin ledger: both successful buys and renewals are transactions.
     (await run_blocking(record_transaction, payload))
+    if payload.get("coupon_code") and int(payload.get("coupon_id") or 0):
+        # Count the discount code as used only now that the order is paid and delivered.
+        try:
+            await run_blocking(
+                discount_codes.redeem,
+                str(payload.get("order_id") or ""),
+                code_id=int(payload.get("coupon_id") or 0),
+                tg_id=int(payload.get("tg_id") or 0),
+                discount_toman=int(payload.get("coupon_discount_toman") or 0),
+                action=str(payload.get("action") or ""),
+            )
+        except Exception:
+            logger.warning("coupon redemption bookkeeping failed order=%s", payload.get("order_id"), exc_info=True)
     if payload.get("action") != "buy":
         return financial_result
 
@@ -8353,6 +8773,12 @@ def successful_order_admin_text(
         financial_lines = [f"روش پرداخت: <b>{' + '.join(components)}</b>"]
         if discount:
             financial_lines.append(f"تخفیف Referral: <b>{discount:,} تومان</b>")
+        coupon_discount = int(payload.get("coupon_discount_toman") or 0)
+        if coupon_discount and payload.get("coupon_code"):
+            financial_lines.append(
+                f"کد تخفیف <code>{html.escape(str(payload['coupon_code']))}</code>: "
+                f"<b>{coupon_discount:,} تومان</b>"
+            )
 
     return (
         f"🧾 <b>{action} موفق</b>\n"
@@ -8367,8 +8793,26 @@ def successful_order_admin_text(
     )
 
 
+_COUPON_TTL = 1800
+
+
+def _coupon_code_in_session(context) -> str:
+    """The discount code the user entered for the order they are building ('' when none)."""
+    try:
+        item = context.user_data.get("coupon")
+    except Exception:
+        return ""
+    if not isinstance(item, dict):
+        return ""
+    if time.time() - float(item.get("ts") or 0) > _COUPON_TTL:
+        context.user_data.pop("coupon", None)
+        return ""
+    return str(item.get("code") or "")
+
+
 async def order_price_breakdown(
-    tg_id: int, plan_key: str, *, service: str = "openvpn", referral_code: str = ""
+    tg_id: int, plan_key: str, *, service: str = "openvpn", referral_code: str = "",
+    coupon_code: str = "", action: str = "buy",
 ) -> dict:
     base_price = int(plans_for(service)[plan_key]["price_toman"])
     referral_is_enabled = referral_enabled()
@@ -8377,7 +8821,20 @@ async def order_price_breakdown(
         (base_price * discount_percent) // 100
         if referral_is_enabled and referral_code else 0
     )
-    after_discount = max(base_price - referral_discount, 0)
+    after_referral = max(base_price - referral_discount, 0)
+    coupon_discount, coupon_id, coupon_percent, coupon_normalized = 0, 0, 0, ""
+    if coupon_code:
+        checked = await run_blocking(
+            discount_codes.validate, coupon_code,
+            tg_id=tg_id, action=action, service=service, price_toman=after_referral,
+        )
+        if not checked["ok"]:
+            raise discount_codes.DiscountError(checked["error"])
+        coupon_discount = int(checked["discount_toman"])
+        coupon_id = int(checked["code"]["id"])
+        coupon_percent = int(checked["code"]["percent"])
+        coupon_normalized = str(checked["code"]["code"])
+    after_discount = max(after_referral - coupon_discount, 0)
     available = await run_blocking(wallet_available, tg_id) if wallet_enabled() else 0
     wallet_used = min(available, after_discount)
     gateway_toman = max(after_discount - wallet_used, 0)
@@ -8386,6 +8843,10 @@ async def order_price_breakdown(
         "referral_discount_percent": discount_percent if referral_is_enabled and referral_code else 0,
         "referral_discount_toman": referral_discount,
         "after_discount_toman": after_discount,
+        "coupon_code": coupon_normalized,
+        "coupon_id": coupon_id,
+        "coupon_percent": coupon_percent,
+        "coupon_discount_toman": coupon_discount,
         "wallet_used_toman": wallet_used,
         "gateway_toman": gateway_toman,
     }
@@ -8403,6 +8864,11 @@ def order_summary_text(
     )
     if referral_code:
         text += f"🎟 تخفیف کد معرف: <b>-{breakdown['referral_discount_toman']:,} تومان</b>\n"
+    if breakdown.get("coupon_discount_toman"):
+        text += (
+            f"🏷 کد تخفیف <code>{html.escape(str(breakdown.get('coupon_code') or ''))}</code>: "
+            f"<b>-{int(breakdown['coupon_discount_toman']):,} تومان</b>\n"
+        )
     if breakdown["wallet_used_toman"]:
         text += f"💰 پرداخت از کیف پول: <b>-{breakdown['wallet_used_toman']:,} تومان</b>\n"
     if breakdown["gateway_toman"]:
@@ -8421,6 +8887,8 @@ def pending_payment_text(pending: dict, notice: str = "") -> str:
     breakdown = {
         "base_price_toman": int(pending.get("base_price_toman") or paid_plan.get("price_toman") or gateway_toman),
         "referral_discount_toman": int(pending.get("referral_discount_toman") or 0),
+        "coupon_code": str(pending.get("coupon_code") or ""),
+        "coupon_discount_toman": int(pending.get("coupon_discount_toman") or 0),
         "wallet_used_toman": int(pending.get("wallet_used_toman") or 0),
         "gateway_toman": gateway_toman,
     }
@@ -8736,9 +9204,27 @@ async def start_order_message(message, context, tg_id: int, service: str, action
         if existing:
             raise RuntimeError("یک سفارش خرید اول در انتظار دارید؛ ابتدا آن را پرداخت یا لغو کنید")
 
-    breakdown = await order_price_breakdown(
-        tg_id, plan_key, service=service, referral_code=referral_code
-    )
+    coupon_code = _coupon_code_in_session(context)
+    try:
+        breakdown = await order_price_breakdown(
+            tg_id, plan_key, service=service, referral_code=referral_code,
+            coupon_code=coupon_code, action=action,
+        )
+    except discount_codes.DiscountError as exc:
+        # The code stopped being valid (expired, used up, wrong scope...). Drop it and
+        # let the customer continue at the normal price instead of failing the order.
+        context.user_data.pop("coupon", None)
+        context.user_data["coupon_asked"] = f"{action}|{service}|{plan_key}"
+        text = f"⚠️ {html.escape(str(exc))}\n\nکد تخفیف حذف شد؛ می‌توانید بدون آن ادامه دهید."
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➡️ ادامه بدون کد تخفیف", callback_data=f"cp|s|{action}|{service}|{plan_key}")],
+            [InlineKeyboardButton("🔙 منوی اصلی", callback_data="home")],
+        ])
+        if edit and hasattr(message, "edit_text"):
+            await safe_edit_text(message, text, parse_mode="HTML", reply_markup=markup)
+        else:
+            await message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+        return
     selected_gateway = str(payment_method or "").strip().lower()
     if breakdown["gateway_toman"] > 0:
         gateways = enabled_payment_gateways()
@@ -8787,8 +9273,14 @@ async def start_order_message(message, context, tg_id: int, service: str, action
         "referrer_tg_id": int(referrer_tg_id or 0),
         "referral_discount_percent": int(breakdown.get("referral_discount_percent") or 0),
         "referral_reward_percent": current_referral_reward_percent() if referral_code else 0,
+        "coupon_code": str(breakdown.get("coupon_code") or ""),
+        "coupon_id": int(breakdown.get("coupon_id") or 0),
+        "coupon_percent": int(breakdown.get("coupon_percent") or 0),
+        "coupon_discount_toman": int(breakdown.get("coupon_discount_toman") or 0),
         "plan_snapshot": _bc_finish(context, current_plan_snapshot),
     }
+    context.user_data.pop("coupon", None)
+    context.user_data.pop("coupon_asked", None)
 
     # Wallet covers the whole payable amount: no gateway at all.
     if breakdown["gateway_toman"] <= 0:
@@ -8915,6 +9407,7 @@ def _assert_delivery_payment_authorized(payload: dict) -> None:
         )
         wallet_used = int(payload.get("wallet_used_toman") or 0)
         discount = int(payload.get("referral_discount_toman") or 0)
+        discount += int(payload.get("coupon_discount_toman") or 0) if payload.get("coupon_code") else 0
         if (
             base_price <= 0
             or wallet_used < 0
@@ -9068,10 +9561,12 @@ async def _deliver_verified_pending_unlocked(
                 if delivery_identifier else None
             ),
         )
-    if wallet_used or payload.get("referral_discount_toman"):
+    if wallet_used or payload.get("referral_discount_toman") or payload.get("coupon_discount_toman"):
         breakdown = {
             "base_price_toman": int(payload.get("base_price_toman") or paid_plan["price_toman"]),
             "referral_discount_toman": int(payload.get("referral_discount_toman", 0) or 0),
+            "coupon_code": str(payload.get("coupon_code") or ""),
+            "coupon_discount_toman": int(payload.get("coupon_discount_toman") or 0),
             "wallet_used_toman": wallet_used,
             "gateway_toman": int(payload.get("gateway_toman") or (int(payload.get("amount_rial", 0)) // 10)),
         }
@@ -10421,3 +10916,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+                                            
