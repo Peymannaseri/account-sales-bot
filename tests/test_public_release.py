@@ -106,7 +106,7 @@ class PublicReleaseTests(unittest.TestCase):
 
     def test_version_is_current_public_release(self):
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version, "1.5.0")
+        self.assertEqual(version, "1.6.0")
         self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
 
     def test_every_module_is_compiled_by_the_installer_and_the_validator(self):
