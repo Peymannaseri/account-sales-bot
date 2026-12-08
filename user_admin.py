@@ -5,6 +5,7 @@ Pure helpers (no Telegram). Every function is blocking; the bot calls them throu
 import secrets
 from urllib.parse import quote
 
+import discount_codes
 import storage
 from storage import _connect, _json_loads, _tx, now_iso
 
@@ -196,7 +197,10 @@ def cancel_order(order_id: str, *, admin_tg_id: int, reason: str = "") -> dict:
         if first_time:
             conn.execute("DELETE FROM purchases WHERE order_id=?", (order_id,))
     result = {"order_id": order_id, "already_cancelled": not first_time,
-              "wallet_refunded": 0, "referral_reversed": 0}
+              "wallet_refunded": 0, "referral_reversed": 0, "coupon_released": False}
+    if first_time:
+        # A cancelled order must not keep using up the discount code's capacity.
+        result["coupon_released"] = discount_codes.release(order_id)
     if wallet_used > 0:
         before = storage.wallet_balance(buyer)
         storage.refund_wallet(buyer, wallet_used, order_id=order_id)
