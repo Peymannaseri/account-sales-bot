@@ -232,6 +232,35 @@ def _schema(conn: sqlite3.Connection):
         CREATE INDEX IF NOT EXISTS idx_transactions_time ON transactions(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_transactions_user_time ON transactions(tg_id, created_at DESC);
 
+        CREATE TABLE IF NOT EXISTS discount_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL UNIQUE,
+            percent INTEGER NOT NULL CHECK(percent BETWEEN 1 AND 100),
+            scope TEXT NOT NULL DEFAULT 'both' CHECK(scope IN ('buy','renew','both')),
+            service TEXT NOT NULL DEFAULT '',
+            expires_at TEXT NOT NULL DEFAULT '',
+            max_uses INTEGER NOT NULL DEFAULT 0,
+            per_user_limit INTEGER NOT NULL DEFAULT 1,
+            max_discount_toman INTEGER NOT NULL DEFAULT 0,
+            min_price_toman INTEGER NOT NULL DEFAULT 0,
+            note TEXT NOT NULL DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+            used_count INTEGER NOT NULL DEFAULT 0,
+            created_by INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS discount_redemptions (
+            order_id TEXT PRIMARY KEY,
+            code_id INTEGER NOT NULL,
+            tg_id INTEGER NOT NULL,
+            discount_toman INTEGER NOT NULL DEFAULT 0,
+            action TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_discount_redemptions_code ON discount_redemptions(code_id, tg_id);
+
         CREATE TABLE IF NOT EXISTS fulfillments (
             order_id TEXT PRIMARY KEY,
             tg_id INTEGER NOT NULL,
@@ -365,6 +394,8 @@ def _schema(conn: sqlite3.Connection):
         ("payment_method", "TEXT NOT NULL DEFAULT ''"),
         ("reseller_id", "INTEGER NOT NULL DEFAULT 0"),
         ("reseller_charge_toman", "INTEGER NOT NULL DEFAULT 0"),
+        ("coupon_code", "TEXT NOT NULL DEFAULT ''"),
+        ("coupon_discount_toman", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if name not in transaction_columns:
             conn.execute(f"ALTER TABLE transactions ADD COLUMN {name} {declaration}")
@@ -1783,6 +1814,8 @@ def record_transaction(payload: dict) -> bool:
         return False
     base = int(payload.get("base_price_toman") or 0)
     discount = int(payload.get("referral_discount_toman") or 0)
+    coupon_code = str(payload.get("coupon_code") or "")
+    coupon_discount = int(payload.get("coupon_discount_toman") or 0) if coupon_code else 0
     wallet_used = int(payload.get("wallet_used_toman") or 0)
     gateway = int(payload.get("gateway_toman") or 0)
     payment_kind = str(payload.get("payment_kind") or "gateway").strip().lower()
@@ -1794,20 +1827,20 @@ def record_transaction(payload: dict) -> bool:
     reseller_id = int(payload.get("reseller_id") or 0)
     reseller_charge = int(payload.get("reseller_charge_toman") or 0)
     if gateway <= 0 and base > 0 and payment_kind not in {"owner", "reseller_debt"}:
-        gateway = max(base - discount - wallet_used, 0)
+        gateway = max(base - discount - coupon_discount - wallet_used, 0)
     with _tx(immediate=True) as conn:
         cur = conn.execute(
             """INSERT OR IGNORE INTO transactions(
                    order_id,tg_id,service,action,plan_key,base_price_toman,
                    referral_discount_toman,wallet_used_toman,gateway_toman,
                    payment_kind,payment_method,reseller_id,reseller_charge_toman,
-                   created_at,legacy
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)""",
+                   created_at,legacy,coupon_code,coupon_discount_toman
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)""",
             (
                 order_id, tg_id, str(payload.get("service") or ""), action,
                 str(payload.get("plan_key") or ""), base, discount, wallet_used,
                 gateway, payment_kind, payment_method, reseller_id,
-                reseller_charge, now_iso(),
+                reseller_charge, now_iso(), coupon_code, coupon_discount,
             ),
         )
         return cur.rowcount > 0
