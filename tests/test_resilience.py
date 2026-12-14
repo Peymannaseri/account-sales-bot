@@ -1898,8 +1898,9 @@ class DynamicPlansV30Tests(unittest.TestCase):
         self.assertEqual(plan["price_toman"], 432_100)
         self.assertEqual(plan["openvpn_profile"], "Exact MikroTik Profile 37")
 
-        ovpn_callbacks = [b.callback_data for row in bot.plans_keyboard("buy", "openvpn").inline_keyboard for b in row if b.callback_data]
-        v2_callbacks = [b.callback_data for row in bot.plans_keyboard("buy", "v2ray").inline_keyboard for b in row if b.callback_data]
+        # Plans are grouped by type (volume/unlimited) and duration; this one is volume, 2 months.
+        ovpn_callbacks = [b.callback_data for row in bot.plans_keyboard("buy", "openvpn", None, "v", "m2").inline_keyboard for b in row if b.callback_data]
+        v2_callbacks = [b.callback_data for row in bot.plans_keyboard("buy", "v2ray", None, "v", "m2").inline_keyboard for b in row if b.callback_data]
         self.assertIn(f"plan|buy|openvpn|{self.key}", ovpn_callbacks)
         self.assertIn(f"plan|buy|v2ray|{self.key}", v2_callbacks)
 
