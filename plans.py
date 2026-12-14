@@ -114,6 +114,52 @@ def _row_to_plan(row: dict) -> dict:
     return plan
 
 
+# ---------------------------------------------------------------- user-facing categories
+# Customers first pick the type (unlimited / volume) and then the duration (1 month,
+# 3 months, ...). These helpers are pure so the grouping can be tested without Telegram.
+TYPE_UNLIMITED = "u"
+TYPE_VOLUME = "v"
+TYPE_LABELS = {TYPE_UNLIMITED: "♾ نامحدود", TYPE_VOLUME: "📊 حجمی"}
+VOLUME_PLAN_NOTE = "ℹ️ در پلن‌های حجمی محدودیتی برای تعداد کاربر (اتصال همزمان) وجود ندارد."
+
+
+def plan_type(plan: dict) -> str:
+    return TYPE_UNLIMITED if int(plan.get("gb") or 0) >= UNLIMITED_PLAN_GB else TYPE_VOLUME
+
+
+def duration_key(plan: dict) -> str:
+    months = int(plan.get("months") or 0)
+    return f"m{months}" if months > 0 else f"d{int(plan.get('days') or 0)}"
+
+
+def duration_label(key: str) -> str:
+    kind, number = key[:1], key[1:]
+    return f"{number} ماهه" if kind == "m" else f"{number} روزه"
+
+
+def _duration_sort(key: str) -> int:
+    number = int(key[1:] or 0)
+    return number * 30 if key.startswith("m") else number
+
+
+def plan_types(plans: Mapping) -> list[str]:
+    """Types present in ``plans``, unlimited first."""
+    present = {plan_type(p) for p in plans.values()}
+    return [t for t in (TYPE_UNLIMITED, TYPE_VOLUME) if t in present]
+
+
+def plan_durations(plans: Mapping, ptype: str | None = None) -> list[str]:
+    keys = {duration_key(p) for p in plans.values() if ptype is None or plan_type(p) == ptype}
+    return sorted(keys, key=_duration_sort)
+
+
+def filter_plans(plans: Mapping, ptype: str | None = None, duration: str | None = None) -> list[str]:
+    return [
+        k for k, p in plans.items()
+        if (not ptype or plan_type(p) == ptype) and (not duration or duration_key(p) == duration)
+    ]
+
+
 class PlanRegistry(Mapping):
     """Thread-safe, zero-I/O plan snapshot shared by all worker lanes.
 
