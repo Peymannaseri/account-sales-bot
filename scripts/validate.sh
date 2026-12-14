@@ -26,6 +26,7 @@ for test_file in \
   test_features_v15.py \
   test_account_cleanup.py \
   test_discount_codes.py \
+  test_plan_categories.py \
   test_public_release.py
 do
   python3 -m unittest discover -s tests -p "$test_file"
