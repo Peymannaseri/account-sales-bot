@@ -43,6 +43,17 @@ class PureTests(unittest.TestCase):
         self.assertEqual(plans.filter_plans(PLANS, "v", "m1"), ["a", "e"])
         self.assertEqual(plans.filter_plans(PLANS, "u", "m3"), ["d"])
 
+    def test_plans_are_listed_smallest_volume_first_then_cheapest(self):
+        shuffled = {
+            "p90": {"gb": 90, "months": 3, "days": 90, "price_toman": 1_900_000},
+            "p30": {"gb": 30, "months": 3, "days": 90, "price_toman": 700_000},
+            "p60": {"gb": 60, "months": 3, "days": 90, "price_toman": 1_200_000},
+            "u5": {"gb": U, "months": 3, "days": 90, "price_toman": 3_000_000, "max_users": 5},
+            "u2": {"gb": U, "months": 3, "days": 90, "price_toman": 2_000_000, "max_users": 2},
+        }
+        self.assertEqual(plans.filter_plans(shuffled, "v", "m3"), ["p30", "p60", "p90"])
+        self.assertEqual(plans.filter_plans(shuffled, "u", "m3"), ["u2", "u5"])
+
     def test_day_only_plans_sort_by_length(self):
         mixed = {"x": {"gb": 5, "months": 0, "days": 45}, "y": {"gb": 5, "months": 1, "days": 30}}
         self.assertEqual(plans.plan_durations(mixed), ["m1", "d45"])
