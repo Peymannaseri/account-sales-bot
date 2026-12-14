@@ -1,4 +1,5 @@
 import html
+import io
 import asyncio
 import inspect
 import os
@@ -19,6 +20,7 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import unquote, urlsplit
 
+import segno
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, CopyTextButton, InputFile
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import ApplicationBuilder, BaseUpdateProcessor, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
@@ -97,6 +99,8 @@ from storage import (
 )
 import account_cleanup
 import renewal
+import gift_codes
+import sales_report
 from services import mikrotik
 from services.xui import XUIClient
 from services.zarinpal import (
@@ -748,7 +752,10 @@ def service_choose_keyboard():
 
 
 def wallet_keyboard():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="home")]])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎁 ثبت کد هدیه", callback_data="gift|enter")],
+        [InlineKeyboardButton("🔙 بازگشت", callback_data="home")],
+    ])
 
 
 def referral_keyboard(code: str):
@@ -1129,7 +1136,8 @@ def renewal_rows(tg_id: int, service: str, identifier: str) -> list:
     return rows
 
 
-def my_account_keyboard(service: str, identifier: str, *, username: str = "", password: str = "", tg_id: int = 0):
+def my_account_keyboard(service: str, identifier: str, *, username: str = "", password: str = "", tg_id: int = 0,
+                        sub_url: str = ""):
     ref = account_ref(identifier)
     rows = []
     if service == "openvpn":
@@ -1137,6 +1145,8 @@ def my_account_keyboard(service: str, identifier: str, *, username: str = "", pa
         rows.append([InlineKeyboardButton("📋 کپی یوزرنیم", copy_text=CopyTextButton(copy_username))])
         if password:
             rows.append([InlineKeyboardButton("📋 کپی پسورد", copy_text=CopyTextButton(str(password)[:256]))])
+    if service == "v2ray":
+        rows.extend(v2ray_link_rows(identifier, sub_url))
     rows.append([InlineKeyboardButton("📊 مشاهده حجم و روز باقیمانده", callback_data=f"myactref|status|{service}|{ref}")])
     rows.extend(renewal_rows(tg_id, service, identifier))
     if service_sales_enabled(service):
@@ -1198,6 +1208,68 @@ def format_vless_configs(links: list[str], max_chars: int = 3200) -> str:
             "همه لوکیشن‌ها داخل لینک Subscription موجود است.</i>"
         )
     return "\n".join(blocks)
+
+
+def v2ray_link_rows(identifier: str, sub_url: str) -> list:
+    """Copy and QR buttons. Telegram copy buttons carry at most 256 characters."""
+    rows = []
+    if sub_url and len(sub_url) <= 256:
+        rows.append([InlineKeyboardButton("📋 کپی لینک سابسکریپشن", copy_text=CopyTextButton(sub_url))])
+    rows.append([InlineKeyboardButton("📷 دریافت QR کد", callback_data=f"qr|{account_ref(identifier)}|s")])
+    return rows
+
+
+def v2ray_delivery_keyboard(identifier: str, sub_url: str):
+    return InlineKeyboardMarkup(
+        v2ray_link_rows(identifier, sub_url) + list(back_service("v2ray").inline_keyboard)
+    )
+
+
+def qr_png(data: str) -> bytes:
+    out = io.BytesIO()
+    segno.make(data, error="m", micro=False).save(out, kind="png", scale=8, border=4)
+    return out.getvalue()
+
+
+async def send_v2ray_qr(message, tg_id: int, ref: str, which: str):
+    identifier = await run_blocking(_resolve_account_ref, tg_id, "v2ray", ref)
+    account = await run_blocking(_account_record, tg_id, "v2ray", identifier, _lane="xui")
+    sub_url = str(account.get("sub_url") or "")
+    links = [str(x) for x in account.get("links") or []]
+    index = None if which == "s" else int(which)
+    if index is None:
+        data, title = sub_url, "لینک سابسکریپشن (همه لوکیشن‌ها)"
+    elif 0 <= index < len(links):
+        data, title = links[index], _vless_location_label(links[index], index)
+    else:
+        data, title = "", ""
+    if not data:
+        await message.reply_text(
+            "⚠️ لینک این اکانت در دسترس نیست. اطلاعات اکانت را دوباره باز کنید."
+        )
+        return
+    rows = []
+    if len(data) <= 256:
+        rows.append([InlineKeyboardButton("📋 کپی لینک", copy_text=CopyTextButton(data))])
+    buttons = [
+        InlineKeyboardButton(
+            f"📷 {_vless_location_label(link, i)}"[:40], callback_data=f"qr|{ref}|{i}"
+        )
+        for i, link in enumerate(links[:20]) if i != index
+    ]
+    if index is not None and sub_url:
+        buttons.insert(0, InlineKeyboardButton("📷 سابسکریپشن", callback_data=f"qr|{ref}|s"))
+    rows += [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    caption = f"📷 <b>{html.escape(title)}</b>\n<code>{html.escape(identifier)}</code>"
+    # Long VLESS links do not fit a copy button; show them as tap-to-copy text.
+    if len(data) > 256 and len(data) <= 900:
+        caption += f"\n\n<code>{html.escape(data)}</code>"
+    photo = io.BytesIO(await run_blocking(qr_png, data))
+    photo.name = "qr.png"
+    await message.reply_photo(
+        photo=photo, caption=caption, parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+    )
 
 
 def v2ray_delivery_text(title: str, email: str, gb: int, days: int, sub_url: str, links: list[str]) -> str:
@@ -1740,6 +1812,7 @@ async def show_admin_reports_menu(message, admin_tg_id: int):
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("📊 داشبورد فروش", callback_data="admin_dashboard")],
+            [InlineKeyboardButton("📈 گزارش فروش و خروجی Excel", callback_data="rep|menu")],
             [InlineKeyboardButton("🎁 گزارش معرفی و کیف پول", callback_data="admin_referral_report")],
             [InlineKeyboardButton("✅ تراکنش‌های موفق", callback_data="admin_tx|0")],
             [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_payments_menu")],
@@ -1945,6 +2018,7 @@ async def show_admin_marketing_menu(message, admin_tg_id: int):
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("🎁 تنظیمات معرفی", callback_data="admin_referral_settings")],
             [InlineKeyboardButton("🏷 کدهای تخفیف", callback_data="admin_dc|list|0")],
+            [InlineKeyboardButton("🎁 کدهای هدیه و کارت هدیه", callback_data="gc|list|0")],
             [InlineKeyboardButton("💰 تنظیمات کیف پول", callback_data="admin_wallet_settings")],
             [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_settings_menu")],
         ]),
@@ -3691,7 +3765,7 @@ async def show_wallet(message, tg_id: int):
         text += f"رزرو سفارش‌های در انتظار: <b>{reserved:,} تومان</b>\nموجودی قابل استفاده: <b>{available:,} تومان</b>\n"
     if pending and not reserved:
         text += "سفارش در حال تکمیل: <b>۱ مورد</b>\n"
-    text += "\nکیف پول امکان شارژ دستی توسط کاربر ندارد."
+    text += "\nبا کد هدیه یا کارت هدیه می‌توانید کیف پول را شارژ کنید."
     if referral_enabled():
         text += " اعتبار آن از طریق دعوت دوستان اضافه می‌شود."
     if pending:
@@ -3701,6 +3775,7 @@ async def show_wallet(message, tg_id: int):
                 callback_data="payment|check",
             )],
             [InlineKeyboardButton("❌ لغو آخرین سفارش", callback_data="payment|cancel")],
+            [InlineKeyboardButton("🎁 ثبت کد هدیه", callback_data="gift|enter")],
             [InlineKeyboardButton("🔙 بازگشت", callback_data="home")],
         ])
     else:
@@ -6458,6 +6533,33 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             return
 
+        if parts[0] == "qr" and len(parts) == 3:
+            await send_v2ray_qr(q.message, q.from_user.id, parts[1], parts[2])
+            return
+
+        if parts[0] == "gift" and len(parts) == 2:
+            uid = q.from_user.id
+            context.user_data.pop("awaiting", None)
+            if parts[1] != "enter" or not wallet_enabled() or is_reseller(uid):
+                await show_wallet(q.message, uid)
+                return
+            context.user_data["awaiting"] = {"kind": "gift_redeem"}
+            await safe_edit_text(
+                q.message, "🎁 کد هدیه را ارسال کنید:",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data="gift|cancel")]]),
+            )
+            return
+
+        if parts[0] in {"gc", "rep"}:
+            if not is_admin(q.from_user.id):
+                return
+            context.user_data.pop("awaiting", None)
+            if parts[0] == "gc":
+                await gift_admin_callback(q.message, context, parts[1:])
+            else:
+                await report_callback(q.message, context, q.from_user.id, parts[1:])
+            return
+
         if parts[0] == "rnw" and len(parts) == 4:
             await one_click_renew(q, context, parts[1], parts[2], parts[3])
             return
@@ -6870,6 +6972,7 @@ async def show_my_account_detail(message, tg_id: int, service: str, identifier: 
             username=username if service == "openvpn" else "",
             password=password if service == "openvpn" else "",
             tg_id=tg_id,
+            sub_url=sub_url if service == "v2ray" else "",
         ),
         disable_web_page_preview=True,
     )
@@ -7374,6 +7477,17 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     schedule_telegram_profile(context, update.effective_user)
     value = (update.message.text or "").strip()
     awaiting = dict(context.user_data.get("awaiting") or {})
+
+    if awaiting.get("kind") == "gift_redeem":
+        await redeem_gift_message(update.message, context, update.effective_user.id, value)
+        return
+
+    if awaiting.get("kind") == "gift_new":
+        if not is_admin(update.effective_user.id):
+            context.user_data.pop("awaiting", None)
+            return
+        await gift_new_step(update.message, context, update.effective_user.id, awaiting, value)
+        return
 
     if awaiting.get("kind") == "admin_card_reject_reason":
         context.user_data.pop("awaiting", None)
@@ -8582,7 +8696,7 @@ def _delivery_from_journal(journal: dict):
         password = str(result.get("password") or (journal.get("secret") or {}).get("password") or "")
         markup = openvpn_credentials_keyboard(identifier, password) if identifier and password else back_service("openvpn")
     else:
-        markup = back_service("v2ray")
+        markup = v2ray_delivery_keyboard(identifier, str(result.get("sub_url") or ""))
     return text, markup
 
 
@@ -8789,6 +8903,7 @@ async def fulfill(
         )
         if custom_name_taken:
             result_text += "\n\n⚠️ نام دلخواه شما در فاصلهٔ پرداخت توسط شخص دیگری گرفته شد؛ نام بالا به‌صورت خودکار ساخته شد."
+        result_markup = v2ray_delivery_keyboard(email, sub_url)
         delivery_identifier = email
         result_for_journal = {
             "service": "v2ray", "identifier": email, "sub_id": sub_id,
@@ -10510,6 +10625,206 @@ async def _account_expiry_monitor_loop(application, wake: asyncio.Event):
         except Exception as exc:
             logger.exception("account expiry monitor cycle failed: %s", exc)
             await asyncio.sleep(60)
+
+
+# ───────────────────── Gift codes ─────────────────────
+
+_GIFT_FAILURES: dict = {}
+_GIFT_MAX_FAILURES, _GIFT_WINDOW_SECONDS = 5, 600
+
+
+async def redeem_gift_message(message, context, tg_id: int, value: str):
+    context.user_data.pop("awaiting", None)
+    if not wallet_enabled() or is_reseller(tg_id):
+        await message.reply_text("⛔ کیف پول در دسترس نیست.")
+        return
+    now = time.monotonic()
+    failures = [t for t in _GIFT_FAILURES.get(tg_id, []) if now - t < _GIFT_WINDOW_SECONDS]
+    retry = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎁 ثبت کد هدیه", callback_data="gift|enter")],
+        [InlineKeyboardButton("💰 کیف پول", callback_data="menu|wallet")],
+    ])
+    if len(failures) >= _GIFT_MAX_FAILURES:
+        await message.reply_text("⛔ تعداد تلاش ناموفق زیاد است. چند دقیقه بعد دوباره امتحان کنید.")
+        return
+    try:
+        amount, balance = await run_blocking(gift_codes.redeem, value, tg_id)
+    except gift_codes.GiftError as exc:
+        _GIFT_FAILURES[tg_id] = failures + [now]
+        await message.reply_text(f"⚠️ {exc}", reply_markup=retry)
+        return
+    _GIFT_FAILURES.pop(tg_id, None)
+    await message.reply_text(
+        f"✅ کیف پول شما <b>{amount:,} تومان</b> شارژ شد.\n💰 موجودی: <b>{balance:,} تومان</b>",
+        parse_mode="HTML", reply_markup=retry,
+    )
+
+
+_GIFT_PROMPTS = {
+    "amount": "💵 مبلغ هر کد را به تومان بفرستید. مثال: <code>50000</code>",
+    "count": f"🔢 چند کارت ساخته شود؟ (۱ تا {gift_codes.MAX_CARDS_PER_BATCH})",
+    "code": "🔤 متن کد را بفرستید (مثال: <code>NOWRUZ</code>) یا برای کد تصادفی <code>0</code>.",
+    "uses": "👥 چند نفر می‌توانند از این کد استفاده کنند؟ (هر نفر یک‌بار)",
+    "days": "📅 اعتبار کد چند روز باشد؟ برای بدون انقضا <code>0</code>.",
+}
+_GIFT_STEPS = {"card": ("amount", "count", "days"), "promo": ("amount", "code", "uses", "days")}
+
+
+def _gift_cancel_markup():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data="gc|list|0")]])
+
+
+async def gift_new_step(message, context, admin_tg_id: int, awaiting: dict, value: str):
+    mode, step = awaiting["mode"], awaiting["step"]
+    data = dict(awaiting.get("data") or {})
+    try:
+        if step == "code":
+            text = discount_codes.to_ascii_digits(value).strip()
+            data["code"] = "" if text == "0" else discount_codes.normalize_code(text)
+            if text != "0" and not data["code"]:
+                raise gift_codes.GiftError("کد باید ۳ تا ۳۲ حرف انگلیسی، عدد، - یا _ باشد.")
+        else:
+            limits = {
+                "amount": (gift_codes.MIN_AMOUNT, gift_codes.MAX_AMOUNT),
+                "count": (1, gift_codes.MAX_CARDS_PER_BATCH),
+                "uses": (1, 100_000), "days": (0, 3650),
+            }[step]
+            data[step] = discount_codes.parse_int(value, minimum=limits[0], maximum=limits[1])
+        steps = _GIFT_STEPS[mode]
+        if step != steps[-1]:
+            following = steps[steps.index(step) + 1]
+            context.user_data["awaiting"] = {**awaiting, "step": following, "data": data}
+            await message.reply_text(
+                _GIFT_PROMPTS[following], parse_mode="HTML", reply_markup=_gift_cancel_markup()
+            )
+            return
+        codes = await run_blocking(
+            gift_codes.create_codes, data["amount"], count=data.get("count", 1),
+            max_uses=data.get("uses", 1), expiry_days=data["days"],
+            code=data.get("code", ""), admin_tg_id=admin_tg_id,
+        )
+    except (gift_codes.GiftError, discount_codes.DiscountError) as exc:
+        await message.reply_text(f"⚠️ {exc}", reply_markup=_gift_cancel_markup())
+        return
+    context.user_data.pop("awaiting", None)
+    listing = "\n".join(f"<code>{c}</code>" for c in codes)
+    await message.reply_text(
+        f"✅ {len(codes)} کد {data['amount']:,} تومانی ساخته شد. برای کپی روی هر کد بزنید:\n\n{listing}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 کدهای هدیه", callback_data="gc|list|0")]]),
+    )
+
+
+async def gift_admin_callback(message, context, args: list):
+    action = args[0] if args else "list"
+    if action in {"card", "promo"}:
+        context.user_data["awaiting"] = {"kind": "gift_new", "mode": action, "step": "amount", "data": {}}
+        await safe_edit_text(
+            message, _GIFT_PROMPTS["amount"], parse_mode="HTML", reply_markup=_gift_cancel_markup()
+        )
+        return
+    if action in {"view", "tog"}:
+        code_id = int(args[1])
+        if action == "tog":
+            await run_blocking(gift_codes.toggle, code_id)
+        row = await run_blocking(gift_codes.get_code, code_id)
+        if row:
+            expiry = discount_codes.format_expiry(row["expires_at"])
+            await safe_edit_text(
+                message,
+                admin_rtl_text(
+                    f"🎁 <code>{row['code']}</code>\n\n"
+                    f"مبلغ: <b>{row['amount_toman']:,} تومان</b>\n"
+                    f"استفاده: <b>{row['used_count']} / {row['max_uses']}</b>\n"
+                    f"انقضا: <b>{html.escape(expiry)}</b>\n"
+                    f"وضعیت: <b>{'✅ فعال' if row['active'] else '⛔ غیرفعال'}</b>"
+                ),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📋 کپی کد", copy_text=CopyTextButton(row["code"]))],
+                    [InlineKeyboardButton(
+                        "⛔ غیرفعال کردن" if row["active"] else "✅ فعال کردن",
+                        callback_data=f"gc|tog|{code_id}",
+                    )],
+                    [InlineKeyboardButton("🔙 بازگشت", callback_data="gc|list|0")],
+                ]),
+            )
+            return
+    page = max(int(args[1]), 0) if action == "list" and len(args) > 1 else 0
+    rows, total = await run_blocking(gift_codes.list_codes, page * 8, 8)
+    keyboard = [[InlineKeyboardButton(
+        f"{'✅' if r['active'] and r['used_count'] < r['max_uses'] else '⛔'} {r['code']} | "
+        f"{r['amount_toman']:,} | {r['used_count']}/{r['max_uses']}",
+        callback_data=f"gc|view|{r['id']}",
+    )] for r in rows]
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"gc|list|{page - 1}"))
+    if (page + 1) * 8 < total:
+        nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"gc|list|{page + 1}"))
+    if nav:
+        keyboard.append(nav)
+    keyboard += [
+        [InlineKeyboardButton("➕ ساخت کارت هدیه (یک‌بارمصرف)", callback_data="gc|card")],
+        [InlineKeyboardButton("📣 ساخت کد تبلیغاتی (چند نفره)", callback_data="gc|promo")],
+        [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_marketing_menu")],
+    ]
+    text = f"🎁 <b>کدهای هدیه</b>\n\nتعداد: <b>{total:,}</b>"
+    if not wallet_enabled():
+        text += "\n⚠️ کیف پول غیرفعال است؛ کاربران فعلاً نمی‌توانند کد ثبت کنند."
+    await safe_edit_text(
+        message, admin_rtl_text(text), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+# ───────────────────── Sales report ─────────────────────
+
+def _build_sales_report(period: str):
+    tz = _backup_timezone()
+    now_local = datetime.now(tz)
+    start, end = sales_report.period_bounds(period, now_local)
+    plans = {service: dict(plans_for(service)) for service in ("openvpn", "v2ray")}
+    title = sales_report.PERIODS[period]
+    if period in {"today", "yesterday"}:
+        day = now_local.date() - timedelta(days=int(period == "yesterday"))
+        title += f" ({sales_report.jalali_text(day)})"
+    elif period in {"month", "prevmonth"}:
+        first = datetime.fromisoformat(start).astimezone(tz).date()
+        title += " (%04d/%02d)" % sales_report.jalali(first)[:2]
+    return sales_report.build(start, end, tz, plans), title, now_local
+
+
+async def report_callback(message, context, admin_tg_id: int, args: list):
+    action = args[0] if args else "menu"
+    periods = list(sales_report.PERIODS.items())
+    if action == "menu":
+        keyboard = [
+            [InlineKeyboardButton(label, callback_data=f"rep|show|{key}") for key, label in periods[i:i + 2]]
+            for i in range(0, len(periods), 2)
+        ]
+        keyboard.append([InlineKeyboardButton("🔙 بازگشت", callback_data="admin_reports_menu")])
+        await safe_edit_text(
+            message, admin_rtl_text("📈 <b>گزارش فروش</b>\n\nبازه را انتخاب کنید:"),
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+        return
+    period = args[1]
+    report, title, now_local = await run_blocking(_build_sales_report, period, _lane="db")
+    if action == "xlsx":
+        document = io.BytesIO(await run_blocking(sales_report.to_xlsx, report, title))
+        document.name = f"sales-{period}-{now_local.strftime('%Y%m%d-%H%M')}.xlsx"
+        await context.bot.send_document(
+            chat_id=admin_tg_id, document=document, filename=document.name,
+            caption=f"📥 گزارش فروش: {title}",
+        )
+        return
+    await safe_edit_text(
+        message, admin_rtl_text(sales_report.summary_text(report, title)), parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📥 خروجی Excel", callback_data=f"rep|xlsx|{period}")],
+            [InlineKeyboardButton("🔙 انتخاب بازه", callback_data="rep|menu")],
+        ]),
+    )
 
 
 # ───────────────────── One-tap and automatic renewal ─────────────────────

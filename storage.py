@@ -134,6 +134,26 @@ def _schema(conn: sqlite3.Connection):
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS gift_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL UNIQUE,
+            amount_toman INTEGER NOT NULL CHECK(amount_toman > 0),
+            max_uses INTEGER NOT NULL DEFAULT 1,
+            used_count INTEGER NOT NULL DEFAULT 0,
+            expires_at TEXT NOT NULL DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 1,
+            created_by INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS gift_redemptions (
+            code_id INTEGER NOT NULL,
+            tg_id INTEGER NOT NULL,
+            amount_toman INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(code_id, tg_id)
+        );
+
         CREATE TABLE IF NOT EXISTS purchases (
             order_id TEXT PRIMARY KEY,
             tg_id INTEGER NOT NULL REFERENCES users(tg_id) ON DELETE CASCADE,

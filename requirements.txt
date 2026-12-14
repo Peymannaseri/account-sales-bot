@@ -15,5 +15,10 @@ idna==3.18
 urllib3==2.7.0
 typing-extensions==4.16.0
 
+# V2Ray QR codes and the Excel sales report.
+segno==1.6.6
+openpyxl==3.1.5
+et-xmlfile==2.0.0
+
 # Optional: SFTP download of the MikroTik User Manager backup (Ubuntu server; FTP is the stdlib fallback).
 paramiko>=3.5,<5
