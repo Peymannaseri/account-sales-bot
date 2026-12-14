@@ -120,7 +120,9 @@ def _row_to_plan(row: dict) -> dict:
 TYPE_UNLIMITED = "u"
 TYPE_VOLUME = "v"
 TYPE_LABELS = {TYPE_UNLIMITED: "♾ نامحدود", TYPE_VOLUME: "📊 حجمی"}
-VOLUME_PLAN_NOTE = "ℹ️ در پلن‌های حجمی محدودیتی برای تعداد کاربر (اتصال همزمان) وجود ندارد."
+# U+200F (RTL mark) first: a line that starts with an emoji is laid out left-to-right by
+# Telegram, which pushes the final full stop of a Persian sentence to the wrong side.
+VOLUME_PLAN_NOTE = "\u200fℹ️ در پلن‌های حجمی، محدودیتی برای تعداد کاربر (اتصال همزمان) وجود ندارد."
 
 
 def plan_type(plan: dict) -> str:
@@ -153,11 +155,21 @@ def plan_durations(plans: Mapping, ptype: str | None = None) -> list[str]:
     return sorted(keys, key=_duration_sort)
 
 
+def _plan_order(item) -> tuple:
+    key, p = item
+    return (
+        int(p.get("gb") or 0), int(p.get("max_users") or 0), int(p.get("days") or 0),
+        int(p.get("price_toman") or 0), str(key).lower(),
+    )
+
+
 def filter_plans(plans: Mapping, ptype: str | None = None, duration: str | None = None) -> list[str]:
-    return [
-        k for k, p in plans.items()
+    """Matching plan keys, smallest volume first, then fewer users, shorter, cheaper."""
+    matched = [
+        (k, p) for k, p in plans.items()
         if (not ptype or plan_type(p) == ptype) and (not duration or duration_key(p) == duration)
     ]
+    return [k for k, _ in sorted(matched, key=_plan_order)]
 
 
 class PlanRegistry(Mapping):
