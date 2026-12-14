@@ -50,6 +50,7 @@ from app_settings import (
 )
 import discount_codes
 from account_notifications import classify_openvpn_status, classify_v2ray_status
+import plans as plans_module
 from plans import (
     TEST_PLAN, price_rial, gb_to_bytes, plan_snapshot, plans_for, refresh_plans,
     refresh_test_plan, test_plan_enabled, pending_plan_is_stale, snapshot_for_delivery,
@@ -631,7 +632,7 @@ def _maintenance_blocks_callback(data: str) -> bool:
         return True
     if parts[0] == "ref":
         return True
-    if parts[0] == "cp":
+    if parts[0] in {"cp", "pcat"}:
         return True
     if parts[0] in {"acct", "myact"} and len(parts) >= 2 and parts[1] == "renew":
         return True
@@ -788,10 +789,64 @@ def service_menu_keyboard(service: str, tg_id: int = 0):
     return InlineKeyboardMarkup(rows)
 
 
-def plans_keyboard(action: str, service: str, back_callback: str | None = None):
+def _plans_back_code(back_callback: str | None) -> str:
+    """One-letter code for the 'back' target so it fits in callback_data (64 bytes)."""
+    back = str(back_callback or "")
+    if back.startswith("myacctref|"):
+        return "r"
+    if back.startswith("myacct|"):
+        return "a"
+    return "s"
+
+
+def plans_prompt(service: str, text: str = "📦 پلن موردنظر را انتخاب کنید:", ptype: str | None = None) -> str:
+    """Selection prompt, with the volume-plan note when volume plans are on offer."""
     registry = plans_for(service)
-    rows = [[InlineKeyboardButton(plan_text(k, service), callback_data=f"plan|{action}|{service}|{k}")] for k in registry]
-    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=back_callback or f"svc|{service}")])
+    if ptype in (None, plans_module.TYPE_VOLUME) and plans_module.TYPE_VOLUME in plans_module.plan_types(registry):
+        return f"{text}\n\n{plans_module.VOLUME_PLAN_NOTE}"
+    return text
+
+
+def plans_keyboard(
+    action: str, service: str, back_callback: str | None = None,
+    ptype: str | None = None, duration: str | None = None,
+):
+    """Category -> duration -> plan picker. A step with a single choice is skipped."""
+    registry = plans_for(service)
+    default_back = back_callback or f"svc|{service}"
+    b = _plans_back_code(back_callback)
+    types = plans_module.plan_types(registry)
+    rows = []
+    if ptype is None and len(types) > 1:
+        for t in types:
+            rows.append([InlineKeyboardButton(
+                plans_module.TYPE_LABELS[t], callback_data=f"pcat|{action}|{service}|{t}|-|{b}"
+            )])
+        rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=default_back)])
+        return InlineKeyboardMarkup(rows)
+    if ptype is None and types:
+        ptype = types[0]
+        type_chosen_by_user = False
+    else:
+        type_chosen_by_user = ptype is not None and len(types) > 1
+    durations = plans_module.plan_durations(registry, ptype)
+    if duration is None and len(durations) > 1:
+        for d in durations:
+            rows.append([InlineKeyboardButton(
+                plans_module.duration_label(d), callback_data=f"pcat|{action}|{service}|{ptype or '-'}|{d}|{b}"
+            )])
+        back = f"pcat|{action}|{service}|-|-|{b}" if type_chosen_by_user else default_back
+        rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=back)])
+        return InlineKeyboardMarkup(rows)
+    keys = plans_module.filter_plans(registry, ptype, duration)
+    rows = [[InlineKeyboardButton(plan_text(k, service), callback_data=f"plan|{action}|{service}|{k}")] for k in keys]
+    if duration is not None and len(durations) > 1:
+        back = f"pcat|{action}|{service}|{ptype or '-'}|-|{b}"
+    elif type_chosen_by_user:
+        back = f"pcat|{action}|{service}|-|-|{b}"
+    else:
+        back = default_back
+    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=back)])
     return InlineKeyboardMarkup(rows)
 
 
@@ -6246,7 +6301,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         reply_markup=back_service(service),
                     )
                 else:
-                    await q.message.edit_text("📦 پلن موردنظر را انتخاب کنید:", reply_markup=plans_keyboard("buy", service))
+                    await q.message.edit_text(plans_prompt(service), reply_markup=plans_keyboard("buy", service))
             elif action in ("status", "renew"):
                 # Keep the old renewal/status picker compatible with older messages.
                 await show_account_picker(q.message, q.from_user.id, service, action)
@@ -6268,7 +6323,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await q.message.edit_text("⚠️ تمدید این سرویس در حال حاضر غیرفعال است.", reply_markup=await main_menu_keyboard(q.from_user.id))
                     return
                 await q.message.edit_text(
-                    f"♻️ تمدید <code>{html.escape(identifier)}</code>\n\nپلن جدید را انتخاب کنید:",
+                    plans_prompt(service, f"♻️ تمدید <code>{html.escape(identifier)}</code>\n\nپلن جدید را انتخاب کنید:"),
                     parse_mode="HTML",
                     reply_markup=plans_keyboard("renew", service),
                 )
@@ -6288,7 +6343,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await q.message.edit_text("⚠️ تمدید این سرویس در حال حاضر غیرفعال است.", reply_markup=await main_menu_keyboard(q.from_user.id))
                     return
                 await q.message.edit_text(
-                    f"♻️ تمدید <code>{html.escape(identifier)}</code>\n\nپلن جدید را انتخاب کنید:",
+                    plans_prompt(service, f"♻️ تمدید <code>{html.escape(identifier)}</code>\n\nپلن جدید را انتخاب کنید:"),
                     parse_mode="HTML",
                     reply_markup=plans_keyboard("renew", service),
                 )
@@ -6324,7 +6379,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await q.message.edit_text("⚠️ تمدید این سرویس در حال حاضر غیرفعال است.", reply_markup=await main_menu_keyboard(q.from_user.id))
                     return
                 await q.message.edit_text(
-                    f"♻️ تمدید <code>{html.escape(identifier)}</code>\n\nپلن جدید را انتخاب کنید:",
+                    plans_prompt(service, f"♻️ تمدید <code>{html.escape(identifier)}</code>\n\nپلن جدید را انتخاب کنید:"),
                     parse_mode="HTML",
                     reply_markup=plans_keyboard("renew", service, f"myacct|{service}|{identifier}"),
                 )
@@ -6348,7 +6403,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await q.message.edit_text("⚠️ تمدید این سرویس در حال حاضر غیرفعال است.", reply_markup=await main_menu_keyboard(q.from_user.id))
                     return
                 await q.message.edit_text(
-                    f"♻️ تمدید <code>{html.escape(identifier)}</code>\n\nپلن جدید را انتخاب کنید:",
+                    plans_prompt(service, f"♻️ تمدید <code>{html.escape(identifier)}</code>\n\nپلن جدید را انتخاب کنید:"),
                     parse_mode="HTML",
                     reply_markup=plans_keyboard(
                         "renew", service,
@@ -6365,6 +6420,40 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["awaiting"] = {"action": action, "service": service}
             label = "یوزرنیم OpenVPN" if service == "openvpn" else "نام Client در V2Ray"
             await q.message.edit_text(f"✍️ {label} را ارسال کنید:", reply_markup=back_service(service))
+            return
+
+        if parts[0] == "pcat" and len(parts) == 6:
+            _, p_action, p_service, p_type, p_dur, p_back = parts
+            if p_action not in {"buy", "renew"} or p_service not in {"openvpn", "v2ray"} or not plans_for(p_service):
+                await safe_edit_text(
+                    q.message, "⚠️ این مرحله منقضی شده است؛ دوباره از منو شروع کنید.",
+                    reply_markup=await main_menu_keyboard(q.from_user.id),
+                )
+                return
+            p_ident = str(context.user_data.get("selected_identifier") or "")
+            if p_action == "renew" and not p_ident:
+                await safe_edit_text(
+                    q.message, "⚠️ اکانت برای تمدید انتخاب نشده است؛ دوباره از منو شروع کنید.",
+                    reply_markup=await main_menu_keyboard(q.from_user.id),
+                )
+                return
+            if p_back == "a" and p_ident:
+                back_cb = f"myacct|{p_service}|{p_ident}"
+            elif p_back == "r" and p_ident:
+                back_cb = f"myacctref|{p_service}|{account_ref(p_ident)}"
+            else:
+                back_cb = f"svc|{p_service}"
+            ptype = None if p_type == "-" else p_type
+            duration = None if p_dur == "-" else p_dur
+            base_text = (
+                f"♻️ تمدید <code>{html.escape(p_ident)}</code>\n\nپلن جدید را انتخاب کنید:"
+                if p_action == "renew" else "📦 پلن موردنظر را انتخاب کنید:"
+            )
+            await q.message.edit_text(
+                plans_prompt(p_service, base_text, ptype),
+                parse_mode="HTML",
+                reply_markup=plans_keyboard(p_action, p_service, back_cb, ptype, duration),
+            )
             return
 
         if parts[0] == "cp" and len(parts) == 5 and parts[1] in {"h", "s"}:
@@ -8266,7 +8355,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_status(update.message, update.effective_user.id, service, identifier, edit=False)
         else:
             await update.message.reply_text(
-                f"♻️ تمدید <code>{html.escape(identifier)}</code>\n\nپلن جدید را انتخاب کنید:",
+                plans_prompt(service, f"♻️ تمدید <code>{html.escape(identifier)}</code>\n\nپلن جدید را انتخاب کنید:"),
                 parse_mode="HTML",
                 reply_markup=plans_keyboard("renew", service),
             )
