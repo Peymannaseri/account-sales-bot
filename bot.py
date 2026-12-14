@@ -11001,7 +11001,5 @@ def main():
         allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY],
         bootstrap_retries=-1,
     )
-
-
 if __name__ == "__main__":
     main()
