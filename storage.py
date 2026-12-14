@@ -127,6 +127,13 @@ def _schema(conn: sqlite3.Connection):
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS auto_renewals (
+            account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            state_json TEXT NOT NULL DEFAULT '{}',
+            updated_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS purchases (
             order_id TEXT PRIMARY KEY,
             tg_id INTEGER NOT NULL REFERENCES users(tg_id) ON DELETE CASCADE,
@@ -399,6 +406,15 @@ def _schema(conn: sqlite3.Connection):
     ):
         if name not in transaction_columns:
             conn.execute(f"ALTER TABLE transactions ADD COLUMN {name} {declaration}")
+    # v1.7: the 90% usage warning is claimed separately from the other two kinds.
+    notification_columns = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(account_expiry_notifications)")
+    }
+    for suffix in ("cycle_key", "claimed_at", "sent_at"):
+        if f"usage90_{suffix}" not in notification_columns:
+            conn.execute(
+                f"ALTER TABLE account_expiry_notifications ADD COLUMN usage90_{suffix} TEXT NOT NULL DEFAULT ''"
+            )
     # v3.8 adds one reversible permission to each reseller. Existing v3.6/v3.7
     # records default to enabled, preserving their previous access to Trial.
     reseller_columns = {
@@ -881,8 +897,8 @@ def claim_account_expiry_notification(
     changes accounts.updated_at and starts a fresh notification cycle.
     """
     notification_kind = str(kind or "").strip().lower()
-    if notification_kind not in {"warning", "expired"}:
-        raise ValueError("Notification kind must be warning or expired")
+    if notification_kind not in {"warning", "expired", "usage90"}:
+        raise ValueError("Unknown notification kind")
     expected_cycle = str(cycle_key or "")
     if not expected_cycle:
         raise ValueError("Notification cycle key is required")
@@ -896,7 +912,7 @@ def claim_account_expiry_notification(
         if not account or str(account["updated_at"]) != expected_cycle:
             return False
         state = conn.execute(
-            "SELECT warning_cycle_key,expired_cycle_key FROM account_expiry_notifications WHERE account_id=?",
+            "SELECT warning_cycle_key,expired_cycle_key,usage90_cycle_key FROM account_expiry_notifications WHERE account_id=?",
             (int(account_id),),
         ).fetchone()
         if state and str(state[cycle_column] or "") == expected_cycle:
@@ -920,8 +936,8 @@ def mark_account_expiry_notification_sent(
     account_id: int, kind: str, cycle_key: str
 ) -> bool:
     notification_kind = str(kind or "").strip().lower()
-    if notification_kind not in {"warning", "expired"}:
-        raise ValueError("Notification kind must be warning or expired")
+    if notification_kind not in {"warning", "expired", "usage90"}:
+        raise ValueError("Unknown notification kind")
     cycle_column = f"{notification_kind}_cycle_key"
     sent_column = f"{notification_kind}_sent_at"
     ts = now_iso()
@@ -946,6 +962,93 @@ def get_account_expiry_notification_state(account_id: int) -> dict:
         return dict(row) if row else {}
     finally:
         conn.close()
+
+
+# -------------------- Wallet auto-renewal --------------------
+
+def _account_id(conn: sqlite3.Connection, tg_id: int, service: str, identifier: str) -> int:
+    row = conn.execute(
+        "SELECT id FROM accounts WHERE tg_id=? AND service=? AND identifier=?",
+        (int(tg_id), str(service), str(identifier)),
+    ).fetchone()
+    return int(row["id"]) if row else 0
+
+
+def _auto_renewal_row(conn: sqlite3.Connection, account_id: int) -> dict:
+    row = conn.execute(
+        "SELECT enabled,state_json FROM auto_renewals WHERE account_id=?", (int(account_id),)
+    ).fetchone()
+    if not row:
+        return {"enabled": False}
+    state = _json_loads(row["state_json"], {})
+    state = dict(state) if isinstance(state, dict) else {}
+    state["enabled"] = bool(row["enabled"])
+    return state
+
+
+def _save_auto_renewal(conn: sqlite3.Connection, account_id: int, state: dict):
+    data = {k: v for k, v in state.items() if k != "enabled"}
+    conn.execute(
+        """INSERT INTO auto_renewals(account_id,enabled,state_json,updated_at) VALUES(?,?,?,?)
+           ON CONFLICT(account_id) DO UPDATE SET enabled=excluded.enabled,
+           state_json=excluded.state_json,updated_at=excluded.updated_at""",
+        (int(account_id), int(bool(state.get("enabled"))), _json_dumps(data), now_iso()),
+    )
+
+
+def get_auto_renewal(tg_id: int, service: str, identifier: str) -> dict:
+    conn = _connect()
+    try:
+        account_id = _account_id(conn, tg_id, service, identifier)
+        return _auto_renewal_row(conn, account_id) if account_id else {"enabled": False}
+    finally:
+        conn.close()
+
+
+def update_auto_renewal(tg_id: int, service: str, identifier: str, **fields) -> bool:
+    """Merge fields into one account's auto-renewal state (``enabled`` included)."""
+    with _tx(immediate=True) as conn:
+        account_id = _account_id(conn, tg_id, service, identifier)
+        if not account_id:
+            return False
+        state = _auto_renewal_row(conn, account_id)
+        state.update(fields)
+        _save_auto_renewal(conn, account_id, state)
+        return True
+
+
+def claim_auto_renewal(tg_id: int, service: str, identifier: str, cycle: str) -> int:
+    """Reserve one charge attempt. Returns the attempt number, or 0 if not allowed."""
+    with _tx(immediate=True) as conn:
+        account_id = _account_id(conn, tg_id, service, identifier)
+        if not account_id:
+            return 0
+        state = _auto_renewal_row(conn, account_id)
+        if not state.get("enabled") or str(state.get("done_cycle") or "") == str(cycle):
+            return 0
+        attempt = int(state.get("attempts") or 0) + 1 if state.get("attempt_cycle") == cycle else 1
+        state.update(done_cycle=str(cycle), attempt_cycle=str(cycle), attempts=attempt)
+        _save_auto_renewal(conn, account_id, state)
+        return attempt
+
+
+def note_account_renewed(tg_id: int, service: str, identifier: str, at: int):
+    """Any successful renewal closes the old period (notice, remembered expiry)."""
+    update_auto_renewal(
+        tg_id, service, identifier,
+        last_renewed_at=int(at), last_expiry=0, notice_cycle="", notice_at=0,
+    )
+
+
+def list_auto_renewal_accounts() -> list[dict]:
+    enabled = {}
+    conn = _connect()
+    try:
+        for row in conn.execute("SELECT account_id FROM auto_renewals WHERE enabled=1"):
+            enabled[int(row["account_id"])] = True
+    finally:
+        conn.close()
+    return [a for a in list_accounts_for_expiry_monitor() if a["account_id"] in enabled]
 
 
 def upsert_account(tg_id: int, service: str, identifier: str, **fields):

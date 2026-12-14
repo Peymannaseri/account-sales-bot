@@ -12,7 +12,7 @@ import secrets
 import functools
 import threading
 import tempfile
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
@@ -91,10 +91,12 @@ from storage import (
     list_incomplete_fulfillments, admin_cleanup_overview, admin_cleanup_apply,
     list_accounts_for_expiry_monitor,
     list_accounts_for_cleanup, delete_accounts_if_unchanged,
+    claim_auto_renewal, get_auto_renewal, list_auto_renewal_accounts, note_account_renewed, update_auto_renewal,
     claim_account_expiry_notification,
     mark_account_expiry_notification_sent,
 )
 import account_cleanup
+import renewal
 from services import mikrotik
 from services.xui import XUIClient
 from services.zarinpal import (
@@ -628,7 +630,7 @@ def _maintenance_blocks_callback(data: str) -> bool:
         return False
     if parts[0] == "act" and len(parts) >= 2 and parts[1] in {"buy", "renew", "test"}:
         return True
-    if parts[0] == "plan":
+    if parts[0] in {"plan", "rnw"}:
         return True
     if parts[0] == "ref":
         return True
@@ -1085,7 +1087,49 @@ def _account_record(tg_id: int, service: str, identifier: str) -> dict:
     return next((a for a in accounts if str(a.get("identifier")) == identifier), {})
 
 
-def my_account_keyboard(service: str, identifier: str, *, username: str = "", password: str = ""):
+def _auto_renew_allowed(tg_id: int) -> bool:
+    """Only wallet customers: admins renew for free and resellers run on debt."""
+    return wallet_enabled() and not is_admin(tg_id) and not is_reseller(tg_id)
+
+
+def _same_plan(service: str, account: dict):
+    """(plan_key, plan) of the package this account already has, if still on sale."""
+    plan_key = str((account or {}).get("plan_key") or "")
+    if not plan_key or (account or {}).get("is_test"):
+        return "", None
+    plan = plans_for(service).get(plan_key)
+    return (plan_key, plan) if plan else ("", None)
+
+
+def auto_renew_button(service: str, identifier: str, enabled: bool):
+    return InlineKeyboardButton(
+        "⛔ لغو تمدید خودکار" if enabled else "🔁 فعال‌سازی تمدید خودکار از کیف پول",
+        callback_data=f"arn|{'off' if enabled else 'on'}|{service}|{account_ref(identifier)}",
+    )
+
+
+def renewal_rows(tg_id: int, service: str, identifier: str) -> list:
+    """One-tap renewal of the current package plus the auto-renew switch."""
+    if not tg_id or not service_sales_enabled(service):
+        return []
+    account = next(
+        (a for a in list_accounts(tg_id, service) if str(a.get("identifier")) == str(identifier)), {}
+    )
+    _key, plan = _same_plan(service, account)
+    if not plan:
+        return []
+    price = "" if is_admin(tg_id) or is_reseller(tg_id) else f" — {int(plan['price_toman']):,} تومان"
+    rows = [[InlineKeyboardButton(
+        f"⚡ تمدید همین بسته{price}",
+        callback_data=f"rnw|{service}|{account_ref(identifier)}|{int(time.time())}",
+    )]]
+    enabled = bool(get_auto_renewal(tg_id, service, identifier).get("enabled"))
+    if enabled or _auto_renew_allowed(tg_id):
+        rows.append([auto_renew_button(service, identifier, enabled)])
+    return rows
+
+
+def my_account_keyboard(service: str, identifier: str, *, username: str = "", password: str = "", tg_id: int = 0):
     ref = account_ref(identifier)
     rows = []
     if service == "openvpn":
@@ -1094,18 +1138,20 @@ def my_account_keyboard(service: str, identifier: str, *, username: str = "", pa
         if password:
             rows.append([InlineKeyboardButton("📋 کپی پسورد", copy_text=CopyTextButton(str(password)[:256]))])
     rows.append([InlineKeyboardButton("📊 مشاهده حجم و روز باقیمانده", callback_data=f"myactref|status|{service}|{ref}")])
+    rows.extend(renewal_rows(tg_id, service, identifier))
     if service_sales_enabled(service):
         rows.append([InlineKeyboardButton("♻️ تمدید اکانت", callback_data=f"myactref|renew|{service}|{ref}")])
     rows.append([InlineKeyboardButton("🔙 بازگشت به اکانت‌های من", callback_data="menu|accounts")])
     return InlineKeyboardMarkup(rows)
 
 
-def my_account_status_keyboard(service: str, identifier: str):
+def my_account_status_keyboard(service: str, identifier: str, *, tg_id: int = 0):
     ref = account_ref(identifier)
     rows = [
         [InlineKeyboardButton("🔄 بروزرسانی وضعیت", callback_data=f"myactref|refresh|{service}|{ref}")],
         [InlineKeyboardButton("🔐 مشاهده اطلاعات کامل اکانت", callback_data=f"myacctref|{service}|{ref}")],
     ]
+    rows.extend(renewal_rows(tg_id, service, identifier))
     if service_sales_enabled(service):
         rows.append([InlineKeyboardButton("♻️ تمدید اکانت", callback_data=f"myactref|renew|{service}|{ref}")])
     rows.append([InlineKeyboardButton("🔙 بازگشت به اکانت‌های من", callback_data="menu|accounts")])
@@ -6371,7 +6417,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if action in {"status", "refresh"}:
                 await show_status(
                     q.message, q.from_user.id, service, identifier,
-                    markup=my_account_status_keyboard(service, identifier),
+                    markup=my_account_status_keyboard(service, identifier, tg_id=q.from_user.id),
                     force_refresh=(action == "refresh"),
                 )
             elif action == "renew":
@@ -6395,7 +6441,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if action in {"status", "refresh"}:
                 await show_status(
                     q.message, q.from_user.id, service, identifier,
-                    markup=my_account_status_keyboard(service, identifier),
+                    markup=my_account_status_keyboard(service, identifier, tg_id=q.from_user.id),
                     force_refresh=(action == "refresh"),
                 )
             elif action == "renew":
@@ -6410,6 +6456,14 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         f"myacctref|{service}|{account_ref(identifier)}",
                     ),
                 )
+            return
+
+        if parts[0] == "rnw" and len(parts) == 4:
+            await one_click_renew(q, context, parts[1], parts[2], parts[3])
+            return
+
+        if parts[0] == "arn" and len(parts) == 4 and parts[1] in {"on", "off"}:
+            await toggle_auto_renew(q, parts[2], parts[3], enable=parts[1] == "on")
             return
 
         if parts[0] == "manual" and len(parts) == 3:
@@ -6815,6 +6869,7 @@ async def show_my_account_detail(message, tg_id: int, service: str, identifier: 
             service, identifier,
             username=username if service == "openvpn" else "",
             password=password if service == "openvpn" else "",
+            tg_id=tg_id,
         ),
         disable_web_page_preview=True,
     )
@@ -8740,6 +8795,9 @@ async def fulfill(
             "sub_url": sub_url, "links": links, "text": result_text, "plan_key": plan_key,
         }
 
+    if action == "renew":
+        await run_blocking(note_account_renewed, tg_id, service, delivery_identifier, int(time.time()))
+
     if order_id:
         saved = await run_blocking(
             mark_fulfillment_provisioned, order_id, result_for_journal
@@ -10269,7 +10327,7 @@ def _openvpn_monitor_quota_bytes(account: dict, info: dict) -> int:
 
 
 def _account_expiry_notification_message(
-    service: str, identifier: str, assessment: dict
+    service: str, identifier: str, assessment: dict, *, tg_id: int = 0
 ) -> tuple[str, InlineKeyboardMarkup]:
     label = SERVICE_LABEL.get(service, service)
     safe_identifier = html.escape(str(identifier or ""))
@@ -10281,6 +10339,8 @@ def _account_expiry_notification_message(
         )
     else:
         reasons = []
+        if assessment.get("usage90"):
+            reasons.append("📊 ۹۰٪ حجم اکانت مصرف شده است.")
         if assessment.get("low_volume"):
             reasons.append("📦 ۱ گیگ یا کمتر از حجم اکانت باقی مانده است.")
         if assessment.get("low_time"):
@@ -10292,13 +10352,16 @@ def _account_expiry_notification_message(
             + "\n\nبرای تمدید، دکمه زیر را بزنید."
         )
     ref = account_ref(identifier)
-    markup = InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            "♻️ تمدید اکانت",
-            callback_data=f"myactref|renew|{service}|{ref}",
-        )
-    ]])
-    return text, markup
+    rows = renewal_rows(tg_id, service, identifier)
+    if rows and service == "openvpn" and assessment.get("kind") != "expired":
+        text += "\n\nℹ️ با تمدید پیش از پایان، بستهٔ جدید جایگزین باقیماندهٔ بستهٔ فعلی می‌شود."
+    if tg_id and get_auto_renewal(tg_id, service, identifier).get("enabled"):
+        text += "\n\n🔁 تمدید خودکار این اکانت فعال است."
+    rows.append([InlineKeyboardButton(
+        "♻️ تمدید اکانت",
+        callback_data=f"myactref|renew|{service}|{ref}",
+    )])
+    return text, InlineKeyboardMarkup(rows)
 
 
 async def _scan_one_account_for_expiry(application, account: dict) -> str:
@@ -10325,6 +10388,7 @@ async def _scan_one_account_for_expiry(application, account: dict) -> str:
                 info,
                 quota_bytes=_openvpn_monitor_quota_bytes(account, info),
             )
+            usage90 = renewal.openvpn_usage_reached(info, _openvpn_monitor_quota_bytes(account, info))
         else:
             status = await run_blocking_retry(
                 XUIClient().status, identifier,
@@ -10332,6 +10396,7 @@ async def _scan_one_account_for_expiry(application, account: dict) -> str:
             )
             STATUS_CACHE.set((service, identifier), status, STATUS_CACHE_TTL_SECONDS)
             assessment = classify_v2ray_status(status)
+            usage90 = renewal.v2ray_usage_reached(status)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -10341,20 +10406,27 @@ async def _scan_one_account_for_expiry(application, account: dict) -> str:
         )
         return "status_error"
 
-    if not assessment:
+    if assessment and assessment.get("kind") == "expired":
+        usage90 = False
+    if not assessment and not usage90:
         return "healthy"
     if not bool(APP_SETTINGS.get("account_expiry_notifications_enabled", True)):
         return "disabled"
-    kind = str(assessment.get("kind") or "")
-    claimed = await run_blocking(
-        claim_account_expiry_notification,
-        account_id, kind, cycle_key,
-        _lane="db",
-    )
-    if not claimed:
+    # One message per scan. The 90% warning and the last-gigabyte/last-day warning
+    # are claimed independently, so an earlier one never silences the other.
+    kinds = []
+    wanted = ([str(assessment.get("kind") or "")] if assessment else []) + (["usage90"] if usage90 else [])
+    for kind in wanted:
+        if await run_blocking(
+            claim_account_expiry_notification, account_id, kind, cycle_key, _lane="db",
+        ):
+            kinds.append(kind)
+    if not kinds:
         return "duplicate_or_stale"
 
-    text, markup = _account_expiry_notification_message(service, identifier, assessment)
+    details = dict(assessment or {"kind": "warning"})
+    details["usage90"] = usage90
+    text, markup = _account_expiry_notification_message(service, identifier, details, tg_id=tg_id)
     try:
         await application.bot.send_message(
             chat_id=tg_id,
@@ -10373,12 +10445,11 @@ async def _scan_one_account_for_expiry(application, account: dict) -> str:
             account_id, service, type(exc).__name__,
         )
         return "send_error"
-    await run_blocking(
-        mark_account_expiry_notification_sent,
-        account_id, kind, cycle_key,
-        _lane="db",
-    )
-    return kind
+    for kind in kinds:
+        await run_blocking(
+            mark_account_expiry_notification_sent, account_id, kind, cycle_key, _lane="db",
+        )
+    return kinds[0]
 
 
 async def _scan_account_service(application, accounts: list[dict]):
@@ -10439,6 +10510,263 @@ async def _account_expiry_monitor_loop(application, wake: asyncio.Event):
         except Exception as exc:
             logger.exception("account expiry monitor cycle failed: %s", exc)
             await asyncio.sleep(60)
+
+
+# ───────────────────── One-tap and automatic renewal ─────────────────────
+
+async def one_click_renew(q, context, service: str, ref: str, issued: str):
+    tg_id = int(q.from_user.id)
+    identifier = await run_blocking(_resolve_account_ref, tg_id, service, ref)
+    state = await run_blocking(get_auto_renewal, tg_id, service, identifier)
+    # An old button (or a double tap) must not buy a second package.
+    if int(state.get("last_renewed_at") or 0) >= int(issued or 0):
+        await q.message.reply_text(
+            "✅ این اکانت بعد از ارسال این دکمه تمدید شده است. برای تمدید دوباره، از «اکانت‌های من» اقدام کنید."
+        )
+        return
+    account = await run_blocking(_account_record, tg_id, service, identifier)
+    plan_key, plan = _same_plan(service, account)
+    context.user_data["selected_identifier"] = identifier
+    context.user_data["service"] = service
+    if not plan:
+        await safe_edit_text(
+            q.message,
+            plans_prompt(service, "⚠️ بستهٔ قبلی دیگر فروخته نمی‌شود. بستهٔ جدید را انتخاب کنید:"),
+            parse_mode="HTML", reply_markup=plans_keyboard("renew", service),
+        )
+        return
+    context.user_data.pop("coupon", None)
+    await start_order_message(q.message, context, tg_id, service, "renew", plan_key, identifier)
+
+
+async def toggle_auto_renew(q, service: str, ref: str, *, enable: bool):
+    tg_id = int(q.from_user.id)
+    identifier = await run_blocking(_resolve_account_ref, tg_id, service, ref)
+    safe_identifier = html.escape(identifier)
+    if not enable:
+        await run_blocking(update_auto_renewal, tg_id, service, identifier, enabled=False)
+        await q.message.reply_text(
+            f"⛔ تمدید خودکار اکانت <code>{safe_identifier}</code> لغو شد. مبلغی برداشت نمی‌شود.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[auto_renew_button(service, identifier, False)]]),
+        )
+        return
+    account = await run_blocking(_account_record, tg_id, service, identifier)
+    _key, plan = _same_plan(service, account)
+    if not plan or not _auto_renew_allowed(tg_id) or not service_sales_enabled(service):
+        await q.message.reply_text("⚠️ تمدید خودکار برای این اکانت در دسترس نیست.")
+        return
+    await run_blocking(
+        update_auto_renewal, tg_id, service, identifier,
+        enabled=True, notice_cycle="", notice_at=0, done_cycle="", attempts=0, short_cycle="",
+    )
+    price = int(plan["price_toman"])
+    balance = await run_blocking(wallet_available, tg_id)
+    when = "در آخرین روز اعتبار" if service == "v2ray" else "هنگام پایان اعتبار"
+    text = (
+        f"🔁 تمدید خودکار اکانت <code>{safe_identifier}</code> فعال شد.\n\n"
+        f"📦 {_vol_phrase(plan)} - {_plan_duration_text(plan)}\n"
+        f"💵 مبلغ: <b>{price:,} تومان</b> (از کیف پول)\n"
+        f"💰 موجودی قابل استفاده: <b>{balance:,} تومان</b>\n\n"
+        f"تمدید {when} انجام می‌شود و پیش از آن پیام اطلاع‌رسانی می‌گیرید."
+    )
+    if balance < price:
+        text += "\n\n⚠️ موجودی فعلی کافی نیست؛ تا زمانی که کافی نشود تمدید انجام نمی‌شود."
+    await q.message.reply_text(
+        text, parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[auto_renew_button(service, identifier, True)]]),
+    )
+
+
+async def _auto_renew_status(service: str, identifier: str, state: dict, now: float):
+    if service == "openvpn":
+        info = await run_blocking_retry(
+            mikrotik.fetch_usage_and_expiry, identifier, retries=0, _lane="mikrotik",
+        )
+        return renewal.openvpn_expiry(
+            info, _openvpn_state_code(info), float(state.get("last_expiry") or 0)
+        )
+    status = await run_blocking_retry(XUIClient().status, identifier, retries=0, _lane="xui")
+    return renewal.v2ray_expiry(status, now)
+
+
+def _user_is_already_renewing(pendings: list, service: str, identifier: str, now: float) -> bool:
+    """``pendings`` is the list of (authority, payload) pairs of one user."""
+    for _authority, item in pendings:
+        if _pending_is_local(item):
+            return True
+        same = (
+            item.get("action") == "renew" and item.get("service") == service
+            and item.get("identifier") == identifier
+        )
+        if same and (_pending_is_card_transfer(item) or now - float(item.get("ts") or 0) < 3600):
+            return True
+    return False
+
+
+async def _auto_renew_one(application, account: dict, now: float | None = None) -> str:
+    now = time.time() if now is None else now
+    tg_id = int(account.get("tg_id") or 0)
+    service = str(account.get("service") or "")
+    identifier = str(account.get("identifier") or "")
+    if not service_sales_enabled(service) or not _auto_renew_allowed(tg_id):
+        return "unavailable"
+    state = await run_blocking(get_auto_renewal, tg_id, service, identifier)
+    if not state.get("enabled"):
+        return "disabled"
+    safe_identifier = html.escape(identifier)
+    plan_key, plan = _same_plan(service, account)
+    if not plan:
+        await run_blocking(update_auto_renewal, tg_id, service, identifier, enabled=False)
+        await application.bot.send_message(
+            chat_id=tg_id, parse_mode="HTML",
+            text=(f"⚠️ بستهٔ اکانت <code>{safe_identifier}</code> دیگر فروخته نمی‌شود؛ "
+                  "تمدید خودکار غیرفعال شد. از «اکانت‌های من» بستهٔ جدید انتخاب کنید."),
+        )
+        return "plan_gone"
+
+    expiry = await _auto_renew_status(service, identifier, state, now)
+    if expiry is None:
+        return "not_due"
+    if expiry != state.get("last_expiry"):
+        await run_blocking(update_auto_renewal, tg_id, service, identifier, last_expiry=expiry)
+    price = int(plan["price_toman"])
+    signature = f"{plan_key}:{plan.get('gb')}:{plan.get('days')}:{price}"
+    cycle = str(int(expiry))
+    decision = renewal.decide(service, expiry, now, state, signature)
+    if decision == "none":
+        return "not_due"
+    cancel_markup = InlineKeyboardMarkup([[auto_renew_button(service, identifier, True)]])
+    balance = await run_blocking(wallet_available, tg_id)
+
+    if decision == "notice":
+        before = renewal.V2RAY_RENEW_BEFORE_SECONDS if service == "v2ray" else 0
+        hours = max(int((max(expiry - before - now, renewal.MIN_NOTICE_SECONDS)) // 3600), 1)
+        wait = f"{hours // 24} روز" if hours >= 48 else f"{hours} ساعت"
+        text = (
+            f"🔔 <b>اعلام تمدید خودکار</b>\n\n"
+            f"اکانت <code>{safe_identifier}</code> حدود {wait} دیگر با همین بسته تمدید می‌شود.\n"
+            f"📦 {_vol_phrase(plan)} - {_plan_duration_text(plan)}\n"
+            f"💵 مبلغ برداشت از کیف پول: <b>{price:,} تومان</b>\n"
+            f"💰 موجودی قابل استفاده: <b>{balance:,} تومان</b>\n\n"
+            "اگر نمی‌خواهید، دکمهٔ لغو را بزنید."
+        )
+        if balance < price:
+            text += "\n⚠️ موجودی کافی نیست؛ تا کافی نشود تمدید انجام نمی‌شود."
+        await application.bot.send_message(
+            chat_id=tg_id, text=text, parse_mode="HTML", reply_markup=cancel_markup,
+        )
+        await run_blocking(
+            update_auto_renewal, tg_id, service, identifier,
+            notice_cycle=cycle, notice_at=now, notice_signature=signature,
+        )
+        return "notice"
+
+    pendings = await run_blocking(list_pending_for_user, tg_id)
+    if _user_is_already_renewing(pendings, service, identifier, now):
+        return "user_order_pending"
+    if balance < price:
+        if state.get("short_cycle") != cycle:
+            await application.bot.send_message(
+                chat_id=tg_id, parse_mode="HTML",
+                text=(f"⚠️ موجودی کیف پول برای تمدید خودکار <code>{safe_identifier}</code> کافی نیست.\n"
+                      f"مبلغ بسته: <b>{price:,} تومان</b> | موجودی: <b>{balance:,} تومان</b>"),
+                reply_markup=InlineKeyboardMarkup(renewal_rows(tg_id, service, identifier)),
+            )
+            await run_blocking(update_auto_renewal, tg_id, service, identifier, short_cycle=cycle)
+        return "insufficient"
+
+    attempt = await run_blocking(claim_auto_renewal, tg_id, service, identifier, cycle)
+    if not attempt:
+        return "not_due"
+    order_id = f"ord-{tg_id}-{secrets.token_hex(10)}"
+    authority = _local_authority("wallet", order_id)
+    payload = {
+        "tg_id": tg_id, "service": service, "action": "renew", "plan_key": plan_key,
+        "identifier": identifier, "order_id": order_id, "payment_kind": "wallet",
+        "first_purchase": False, "base_price_toman": price, "wallet_used_toman": price,
+        "gateway_toman": 0, "wallet_committed": False, "referral_discount_toman": 0,
+        "referral_code": "", "referrer_tg_id": 0,
+        "plan_snapshot": plan_snapshot(plan_key, service), "ts": int(now),
+    }
+    context = SimpleNamespace(bot=application.bot, application=application, user_data={})
+    async with ORDER_LOCKS.hold(order_id):
+        try:
+            await run_blocking(add_pending, authority, payload)
+            await _deliver_verified_pending_unlocked(
+                authority, payload, None, context, delivery_chat_id=tg_id,
+                delivery_prefix="🔁 <b>تمدید خودکار انجام شد</b>",
+            )
+            return "renewed"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("auto renewal failed order=%s", order_id)
+            journal = await run_blocking(get_fulfillment, order_id)
+            journal_state = str((journal or {}).get("state") or "prepared")
+            if journal_state in {"provisioned", "completed"}:
+                return "renewed"  # only the delivery message failed
+            if journal_state == "prepared":
+                # Nothing was written to the server: give the money back.
+                if await run_blocking(wallet_order_debited, order_id):
+                    await run_blocking(refund_wallet, tg_id, price, order_id=order_id)
+                await run_blocking(pop_pending, authority)
+                if attempt < renewal.MAX_ATTEMPTS_PER_CYCLE:
+                    await run_blocking(
+                        update_auto_renewal, tg_id, service, identifier, done_cycle="",
+                    )
+                    return "retry_later"
+                note = "تمدید خودکار انجام نشد و مبلغی از کیف پول کم نشده است. لطفاً دستی تمدید کنید."
+            else:
+                note = "تمدید خودکار کامل نشد. سفارش محفوظ است و مدیر آن را بررسی می‌کند."
+            await notify_admins(
+                context,
+                f"⚠️ <b>خطای تمدید خودکار</b>\nOrder: <code>{html.escape(order_id)}</code>\n"
+                f"User: <code>{tg_id}</code>\nError: <code>{html.escape(str(exc)[:500])}</code>",
+            )
+            await application.bot.send_message(
+                chat_id=tg_id, parse_mode="HTML",
+                text=f"⚠️ اکانت <code>{safe_identifier}</code>: {note}",
+            )
+            return "failed"
+
+
+async def _run_auto_renewals(application) -> dict:
+    counts = {}
+    if _DATABASE_RESTORE_IN_PROGRESS.is_set() or current_maintenance_mode() or not wallet_enabled():
+        return counts
+    for account in await run_blocking(list_auto_renewal_accounts, _lane="db"):
+        if _DATABASE_RESTORE_IN_PROGRESS.is_set() or current_maintenance_mode():
+            break
+        try:
+            result = await _auto_renew_one(application, account)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "auto renewal check failed account_id=%s error=%s",
+                account.get("account_id"), type(exc).__name__,
+            )
+            result = "error"
+        counts[result] = counts.get(result, 0) + 1
+    return counts
+
+
+async def _auto_renew_loop(application):
+    """Independent of the warning monitor: turning warnings off must not stop renewals."""
+    delay = 120
+    while True:
+        await asyncio.sleep(delay)
+        delay = max(int(APP_SETTINGS.get("account_expiry_check_interval_minutes", 30) or 30), 5) * 60
+        try:
+            async with _background_data_activity():
+                summary = await _run_auto_renewals(application)
+            if summary:
+                logger.info("auto renewal scan completed summary=%s", summary)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("auto renewal cycle failed")
 
 
 # ───────────────────── Orphan account cleanup ─────────────────────
@@ -10921,6 +11249,9 @@ async def post_init(application):
     ))
     tasks.append(asyncio.create_task(
         _account_cleanup_loop(application), name="account-cleanup",
+    ))
+    tasks.append(asyncio.create_task(
+        _auto_renew_loop(application), name="auto-renew",
     ))
     for task in tasks:
         task.add_done_callback(

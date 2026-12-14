@@ -184,6 +184,7 @@ install_python_runtime() {
     "$INSTALL_DIR/app_settings.py" \
     "$INSTALL_DIR/restore_manager.py" \
     "$INSTALL_DIR/account_notifications.py" \
+    "$INSTALL_DIR/renewal.py" \
     "$INSTALL_DIR/user_admin.py" \
     "$INSTALL_DIR/account_cleanup.py" \
     "$INSTALL_DIR/discount_codes.py" \
