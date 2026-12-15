@@ -7,7 +7,7 @@ bash -n install.sh update.sh scripts/validate.sh
 
 python3 -m compileall -q .
 python3 -m py_compile \
-  bot.py config.py plans.py storage.py runtime.py app_settings.py restore_manager.py account_notifications.py renewal.py gift_codes.py sales_report.py server_alerts.py user_admin.py tutorial_support.py account_cleanup.py discount_codes.py \
+  bot.py config.py plans.py storage.py runtime.py app_settings.py restore_manager.py account_notifications.py renewal.py winback.py gift_codes.py sales_report.py server_alerts.py user_admin.py tutorial_support.py account_cleanup.py discount_codes.py \
   services/mikrotik.py services/xui.py services/zarinpal.py
 
 for test_file in \
@@ -28,6 +28,7 @@ for test_file in \
   test_discount_codes.py \
   test_plan_categories.py \
   test_auto_renew.py \
+  test_winback_content.py \
   test_gift_report_qr.py \
   test_broadcast_segments.py \
   test_server_alerts.py \

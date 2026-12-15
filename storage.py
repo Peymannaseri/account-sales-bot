@@ -134,6 +134,29 @@ def _schema(conn: sqlite3.Connection):
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS content_overrides (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS winback_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id INTEGER NOT NULL,
+            stage INTEGER NOT NULL,
+            percent INTEGER NOT NULL DEFAULT 0,
+            code TEXT NOT NULL DEFAULT '',
+            claimed_at REAL NOT NULL,
+            sent_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_winback_user ON winback_messages(tg_id, stage);
+
+        CREATE TABLE IF NOT EXISTS winback_accounts (
+            account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+            updated_at TEXT NOT NULL,
+            ended_at REAL NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS gift_codes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             code TEXT NOT NULL UNIQUE,
@@ -426,6 +449,9 @@ def _schema(conn: sqlite3.Connection):
     ):
         if name not in transaction_columns:
             conn.execute(f"ALTER TABLE transactions ADD COLUMN {name} {declaration}")
+    # Personal discount codes (win-back) belong to one customer; 0 means public.
+    if "owner_tg_id" not in {str(row[1]) for row in conn.execute("PRAGMA table_info(discount_codes)")}:
+        conn.execute("ALTER TABLE discount_codes ADD COLUMN owner_tg_id INTEGER NOT NULL DEFAULT 0")
     # v1.7: the 90% usage warning is claimed separately from the other two kinds.
     notification_columns = {
         str(row[1]) for row in conn.execute("PRAGMA table_info(account_expiry_notifications)")
@@ -1036,6 +1062,30 @@ def get_account_expiry_notification_state(account_id: int) -> dict:
         return dict(row) if row else {}
     finally:
         conn.close()
+
+
+# -------------------- Admin-editable texts and settings --------------------
+
+def get_content(key: str) -> str:
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT value FROM content_overrides WHERE key=?", (str(key),)).fetchone()
+        return str(row[0]) if row else ""
+    finally:
+        conn.close()
+
+
+def set_content(key: str, value: str):
+    """An empty value restores the built-in default."""
+    with _tx(immediate=True) as conn:
+        if not value:
+            conn.execute("DELETE FROM content_overrides WHERE key=?", (str(key),))
+            return
+        conn.execute(
+            "INSERT INTO content_overrides(key,value,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+            (str(key), str(value), now_iso()),
+        )
 
 
 # -------------------- Wallet auto-renewal --------------------

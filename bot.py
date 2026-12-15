@@ -95,12 +95,14 @@ from storage import (
     list_incomplete_fulfillments, admin_cleanup_overview, admin_cleanup_apply,
     list_accounts_for_expiry_monitor,
     list_accounts_for_cleanup, delete_accounts_if_unchanged,
+    get_content, set_content,
     claim_auto_renewal, get_auto_renewal, list_auto_renewal_accounts, note_account_renewed, update_auto_renewal,
     claim_account_expiry_notification,
     mark_account_expiry_notification_sent,
 )
 import account_cleanup
 import renewal
+import winback
 import server_alerts
 import gift_codes
 import sales_report
@@ -637,7 +639,7 @@ def _maintenance_blocks_callback(data: str) -> bool:
         return False
     if parts[0] == "act" and len(parts) >= 2 and parts[1] in {"buy", "renew", "test"}:
         return True
-    if parts[0] in {"plan", "rnw"}:
+    if parts[0] in {"plan", "rnw", "win"}:
         return True
     if parts[0] == "ref":
         return True
@@ -1969,6 +1971,7 @@ def admin_settings_menu_keyboard(
         [InlineKeyboardButton("💳 درگاه‌های پرداخت", callback_data="admin_gateways")],
         [InlineKeyboardButton("🎁 بازاریابی و کیف پول", callback_data="admin_marketing_menu")],
         [InlineKeyboardButton("🔔 اعلان‌ها", callback_data="admin_notification_settings")],
+        [InlineKeyboardButton("🎓 ویرایش متن آموزش‌ها", callback_data="cnt|home")],
         [InlineKeyboardButton("📢 ارسال پیام عمومی در ربات", callback_data="admin_broadcast_begin")],
         [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_tools")],
     ])
@@ -2023,6 +2026,7 @@ async def show_admin_marketing_menu(message, admin_tg_id: int):
             [InlineKeyboardButton("🎁 تنظیمات معرفی", callback_data="admin_referral_settings")],
             [InlineKeyboardButton("🏷 کدهای تخفیف", callback_data="admin_dc|list|0")],
             [InlineKeyboardButton("🎁 کدهای هدیه و کارت هدیه", callback_data="gc|list|0")],
+            [InlineKeyboardButton("💌 بازگشت مشتری", callback_data="wba|menu")],
             [InlineKeyboardButton("💰 تنظیمات کیف پول", callback_data="admin_wallet_settings")],
             [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_settings_menu")],
         ]),
@@ -6609,6 +6613,20 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+        if parts[0] == "win" and len(parts) >= 4:
+            await winback_offer(q, context, parts[1:])
+            return
+
+        if parts[0] in {"cnt", "wba"}:
+            if not is_admin(q.from_user.id):
+                return
+            context.user_data.pop("awaiting", None)
+            if parts[0] == "cnt":
+                await content_admin_callback(q.message, context, parts[1:])
+            else:
+                await winback_admin_callback(q.message, context, parts[1:])
+            return
+
         if parts[0] in {"gc", "rep"}:
             if not is_admin(q.from_user.id):
                 return
@@ -6717,7 +6735,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 and not _coupon_code_in_session(context)
                 and not is_admin(q.from_user.id)
                 and not is_reseller(q.from_user.id)
-                and (await run_blocking(discount_codes.has_usable_code, action))
+                and (await run_blocking(discount_codes.has_usable_code, action, tg_id=q.from_user.id))
             ):
                 await q.message.edit_text(
                     "🏷 <b>کد تخفیف دارید؟</b>\n\nاگر کد تخفیف دارید، قبل از پرداخت ثبت کنید.",
@@ -7536,6 +7554,14 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     schedule_telegram_profile(context, update.effective_user)
     value = (update.message.text or "").strip()
     awaiting = dict(context.user_data.get("awaiting") or {})
+
+    if awaiting.get("kind") in {"content_edit", "winback_edit"}:
+        if not is_admin(update.effective_user.id):
+            context.user_data.pop("awaiting", None)
+            return
+        # text_html keeps the admin's bold/links and escapes everything else.
+        await save_admin_text(update.message, context, awaiting, str(update.message.text_html or "").strip())
+        return
 
     if awaiting.get("kind") == "gift_redeem":
         await redeem_gift_message(update.message, context, update.effective_user.id, value)
@@ -10694,6 +10720,355 @@ async def _account_expiry_monitor_loop(application, wake: asyncio.Event):
             await asyncio.sleep(60)
 
 
+# ───────────────────── Admin text editor ─────────────────────
+
+_ADMIN_TEXT_LIMIT = 3000
+
+
+def _content_item(key: str):
+    """(title, default text, back callback) for one editable tutorial text."""
+    parts = key.split(":")
+    if len(parts) == 3 and parts[1] == "topic" and parts[2] in tutorial_support.TOPICS:
+        _key, title, default = tutorial_support.topic_item(parts[2])
+        return title, default, "cnt|home"
+    if len(parts) == 4 and parts[1] in tutorial_support.SERVICES and parts[2] in tutorial_support.OS_LABELS:
+        for item_key, title, default in tutorial_support.editable_items(parts[1], parts[2]):
+            if item_key == key:
+                return title, default, f"cnt|os|{parts[1]}|{parts[2]}"
+    raise ValueError("متن آموزش پیدا نشد")
+
+
+async def _show_content_item(message, key: str, *, note: str = ""):
+    title, default, back = _content_item(key)
+    custom = await run_blocking(get_content, key)
+    rows = [[InlineKeyboardButton("✏️ ویرایش متن", callback_data=f"cnt|e|{key}")]]
+    if custom:
+        if not key.startswith("tut:topic:"):
+            rows.append([InlineKeyboardButton("📋 اعمال برای همه سیستم‌عامل‌ها", callback_data=f"cnt|all|{key}")])
+        rows.append([InlineKeyboardButton("↩️ بازگشت به متن پیش‌فرض", callback_data=f"cnt|r|{key}")])
+    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=back)])
+    status = "ویرایش‌شده" if custom else "پیش‌فرض"
+    body = tutorial_support.preview(custom or default, key)
+    await safe_edit_text(
+        message, f"{note}<b>{title}</b> ({status})\n\n{body}"[:4096],
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows), disable_web_page_preview=True,
+    )
+
+
+async def content_admin_callback(message, context, args: list):
+    action = args[0] if args else "home"
+    if action in {"v", "e", "r", "all"}:
+        key = args[1]
+        title, default, _back = _content_item(key)
+        if action == "e":
+            current = await run_blocking(get_content, key) or default
+            context.user_data["awaiting"] = {"kind": "content_edit", "key": key}
+            hint = ""
+            if "{links}" in default:
+                hint = "\nعبارت {links} را نگه دارید؛ جای لینک‌های دانلود است."
+            elif "{connections}" in default:
+                hint = "\nعبارت {connections} را نگه دارید؛ جای لینک کانکشن‌هاست."
+            await safe_edit_text(
+                message,
+                f"✏️ متن جدید «{title}» را بفرستید.{hint}\n\nمتن فعلی:\n\n<pre>{html.escape(current)}</pre>"[:4096],
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data=f"cnt|v|{key}")]]),
+            )
+            return
+        note = ""
+        if action == "r":
+            await run_blocking(set_content, key, "")
+        elif action == "all":
+            custom = await run_blocking(get_content, key)
+            _tut, svc, _os, step_id = key.split(":")
+            for os_key in tutorial_support.OS_LABELS:
+                await run_blocking(set_content, f"tut:{svc}:{os_key}:{step_id}", custom)
+            note = "✅ برای همه سیستم‌عامل‌ها اعمال شد.\n\n"
+        await _show_content_item(message, key, note=note)
+        return
+
+    rows = []
+    if action == "os":
+        svc, os_key = args[1], args[2]
+        rows = [
+            [InlineKeyboardButton(title, callback_data=f"cnt|v|{key}")]
+            for key, title, _default in tutorial_support.editable_items(svc, os_key)
+        ]
+        back = f"cnt|svc|{svc}"
+    elif action == "svc":
+        svc = args[1]
+        rows = [
+            [InlineKeyboardButton(f"{icon} {name}", callback_data=f"cnt|os|{svc}|{key}")]
+            for key, (icon, name) in tutorial_support.OS_LABELS.items()
+        ]
+        back = "cnt|home"
+    else:
+        rows = [
+            [InlineKeyboardButton(f"{icon} {name}", callback_data=f"cnt|svc|{key}")]
+            for key, (icon, name) in tutorial_support.SERVICES.items()
+        ] + [
+            [InlineKeyboardButton(title, callback_data=f"cnt|v|tut:topic:{key}")]
+            for key, (title, _text) in tutorial_support.TOPICS.items()
+        ]
+        back = "admin_settings_menu"
+    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=back)])
+    await safe_edit_text(
+        message, admin_rtl_text("🎓 <b>ویرایش متن آموزش‌ها</b>\n\nبخش موردنظر را انتخاب کنید:"),
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def save_admin_text(message, context, awaiting: dict, value: str):
+    """Store an edited tutorial text or win-back setting."""
+    if awaiting["kind"] == "content_edit":
+        key, back = awaiting["key"], f"cnt|v|{awaiting['key']}"
+    else:
+        key, back = f"winback:{awaiting['field']}", "wba|menu"
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 مشاهده", callback_data=back)]])
+    field = awaiting.get("field")
+    if awaiting["kind"] == "winback_edit" and field in winback.NUMBERS:
+        _default, low, high = winback.NUMBERS[field]
+        try:
+            number = discount_codes.parse_int(value, minimum=low, maximum=high)
+            cfg = await run_blocking(winback.config)
+            cfg[field] = number
+            if cfg["days1"] >= cfg["days2"]:
+                raise discount_codes.DiscountError("روز پیام دوم باید بعد از پیام اول باشد.")
+        except discount_codes.DiscountError as exc:
+            await message.reply_text(f"⚠️ {exc}", reply_markup=markup)
+            return
+        value = str(number)
+    elif not value or len(value) > _ADMIN_TEXT_LIMIT:
+        await message.reply_text(
+            f"⚠️ متن باید بین ۱ و {_ADMIN_TEXT_LIMIT:,} کاراکتر باشد. دوباره بفرستید.", reply_markup=markup
+        )
+        return
+    await run_blocking(set_content, key, value)
+    context.user_data.pop("awaiting", None)
+    await message.reply_text("✅ ذخیره شد.", reply_markup=markup)
+
+
+# ───────────────────── Win-back campaign ─────────────────────
+
+_WINBACK_INTERVAL_SECONDS = 6 * 3600
+_WINBACK_HOURS = range(10, 22)  # local time; nobody gets marketing at night
+
+
+async def winback_admin_callback(message, context, args: list):
+    action = args[0] if args else "menu"
+    if action == "toggle":
+        cfg = await run_blocking(winback.config)
+        await run_blocking(set_content, "winback:enabled", "" if cfg["enabled"] else "1")
+    elif action == "reset":
+        await run_blocking(set_content, f"winback:{args[1]}", "")
+    elif action == "edit" and (args[1] in winback.NUMBERS or args[1] in winback.TEXTS):
+        field = args[1]
+        cfg = await run_blocking(winback.config)
+        context.user_data["awaiting"] = {"kind": "winback_edit", "field": field}
+        if field in winback.TEXTS:
+            prompt = (
+                "✏️ متن پیام را بفرستید. {name} نام مشتری است.\n"
+                "کد و درصد تخفیف خودکار زیر پیام اضافه می‌شود.\n\n"
+                f"متن فعلی:\n<pre>{html.escape(cfg[field])}</pre>"
+            )
+        else:
+            _default, low, high = winback.NUMBERS[field]
+            prompt = f"عددی بین {low} و {high} بفرستید. مقدار فعلی: <b>{cfg[field]}</b>"
+            if field.startswith("percent"):
+                prompt += "\n(۰ یعنی پیام بدون کد تخفیف)"
+        rows = [[InlineKeyboardButton("❌ انصراف", callback_data="wba|menu")]]
+        if field in winback.TEXTS:
+            rows.insert(0, [InlineKeyboardButton("↩️ متن پیش‌فرض", callback_data=f"wba|reset|{field}")])
+        await safe_edit_text(message, prompt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
+        return
+
+    cfg = await run_blocking(winback.config)
+    stats = await run_blocking(winback.report)
+    text = (
+        "💌 <b>بازگشت مشتری</b>\n\n"
+        f"وضعیت: <b>{'✅ فعال' if cfg['enabled'] else '⛔ غیرفعال'}</b>\n"
+        f"پیام اول: {cfg['days1']} روز بعد از پایان، تخفیف {cfg['percent1']}٪\n"
+        f"پیام دوم: {cfg['days2']} روز بعد از پایان، تخفیف {cfg['percent2']}٪\n"
+        f"اعتبار هر کد: {winback.CODE_VALID_DAYS} روز، یک‌بارمصرف\n\n"
+        "📊 <b>گزارش</b>\n"
+        f"پیام اول ارسال‌شده: <b>{stats['sent1']:,}</b>\n"
+        f"پیام دوم ارسال‌شده: <b>{stats['sent2']:,}</b>\n"
+        f"کد ساخته‌شده: <b>{stats['codes']:,}</b>\n"
+        f"کد استفاده‌شده: <b>{stats['used']:,}</b>\n"
+        f"فروش با این کدها: <b>{stats['revenue']:,}</b> تومان\n"
+        f"تخفیف داده‌شده: <b>{stats['discount']:,}</b> تومان"
+    )
+
+    def button(label, data):
+        return InlineKeyboardButton(label, callback_data=data)
+
+    await safe_edit_text(
+        message, admin_rtl_text(text), parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [button("⛔ غیرفعال کردن" if cfg["enabled"] else "✅ فعال کردن", "wba|toggle")],
+            [button("📅 روز پیام اول", "wba|edit|days1"), button("📅 روز پیام دوم", "wba|edit|days2")],
+            [button("🏷 درصد پیام اول", "wba|edit|percent1"), button("🏷 درصد پیام دوم", "wba|edit|percent2")],
+            [button("✏️ متن پیام اول", "wba|edit|text1"), button("✏️ متن پیام دوم", "wba|edit|text2")],
+            [button("🔙 بازگشت", "admin_marketing_menu")],
+        ]),
+    )
+
+
+async def winback_offer(q, context, args: list):
+    """A button under a win-back message: keep the personal code and open the plans."""
+    action, service = args[0], args[1]
+    tg_id = int(q.from_user.id)
+    if action not in {"buy", "renew"} or service not in SERVICE_LABEL or not service_sales_enabled(service):
+        await q.message.reply_text("⚠️ فروش این سرویس در حال حاضر غیرفعال است.")
+        return
+    code = args[-1]
+    identifier = ""
+    if action == "renew":
+        identifier = await run_blocking(_resolve_account_ref, tg_id, service, args[2])
+    context.user_data.clear()
+    context.user_data["service"] = service
+    note = ""
+    if code != "-":
+        row = await run_blocking(discount_codes.find_code, code)
+        valid = (
+            row and int(row.get("owner_tg_id") or 0) == tg_id and row["active"]
+            and not discount_codes.is_expired(row["expires_at"]) and not row["used_count"]
+        )
+        if valid:
+            context.user_data["coupon"] = {"code": row["code"], "ts": time.time()}
+            note = f"🏷 تخفیف {int(row['percent'])}٪ شما ثبت شد.\n\n"
+        else:
+            note = "⚠️ مهلت کد تخفیف تمام شده یا قبلاً استفاده شده است.\n\n"
+    if identifier:
+        context.user_data["selected_identifier"] = identifier
+    # A new message, so the offer (and its code) stays in the chat.
+    await q.message.reply_text(
+        note + plans_prompt(service), parse_mode="HTML", reply_markup=plans_keyboard(action, service),
+    )
+
+
+async def _winback_account_end(account: dict, now: float):
+    service, identifier = account["service"], account["identifier"]
+    if service == "openvpn":
+        info = await run_blocking_retry(
+            mikrotik.fetch_usage_and_expiry, identifier, retries=0, _lane="mikrotik",
+        )
+        if not info.get("found"):
+            raise LookupError("account not found")
+        return winback.openvpn_end(
+            info, _openvpn_state_code(info), _openvpn_monitor_quota_bytes(account, info), now
+        )
+    status = await run_blocking_retry(XUIClient().status, identifier, retries=0, _lane="xui")
+    return winback.v2ray_end(status, now)
+
+
+async def _winback_one(application, tg_id: int, accounts: list, cfg: dict, now: float) -> str:
+    if is_admin(tg_id) or is_reseller(tg_id):
+        return "excluded"
+    stale_after = (cfg["days2"] + winback.STAGE_WINDOW_DAYS) * winback.DAY
+    ended = []
+    for account in accounts:
+        known = await run_blocking(winback.remembered_end, account, _lane="db")
+        if known is None or now - known < stale_after:
+            is_ended, end = await _winback_account_end(account, now)
+            if not is_ended:
+                return "active"
+            known = await run_blocking(winback.remember_end, account, end, now, _lane="db")
+        ended.append((known, account))
+    ended.sort(key=lambda pair: pair[0], reverse=True)
+    ended_at = ended[0][0]  # the customer's latest service decides
+    stage = winback.due_stage(ended_at, now, cfg)
+    if not stage:
+        return "not_due"
+    if await run_blocking(winback.bought_since, tg_id, ended_at, _lane="db"):
+        return "bought"
+    percent = cfg[f"percent{stage}"]
+    message_id = await run_blocking(winback.claim, tg_id, stage, ended_at, percent, _lane="db")
+    if not message_id:
+        return "duplicate"
+    code = "-"
+    if percent:
+        code = winback.new_code()
+        await run_blocking(
+            discount_codes.create_code, code=code, percent=percent, scope="both",
+            expires_at=(datetime.now(timezone.utc) + timedelta(days=winback.CODE_VALID_DAYS)).isoformat(),
+            max_uses=1, per_user_limit=1, note="winback", owner_tg_id=tg_id, _lane="db",
+        )
+        await run_blocking(winback.attach_code, message_id, code, _lane="db")
+    profile = await run_blocking(get_user_profile, tg_id, _lane="db")
+    name = html.escape(str(profile.get("first_name") or "کاربر"))
+    text = cfg[f"text{stage}"].replace("{name}", name)
+    if percent:
+        text += (
+            f"\n\n🎟 کد اختصاصی شما: <code>{code}</code>\n"
+            f"🏷 <b>{percent}٪ تخفیف</b> خرید یا تمدید، تا {winback.CODE_VALID_DAYS} روز"
+        )
+    rows, services = [], []
+    for _end, account in ended[:3]:
+        service = account["service"]
+        if not service_sales_enabled(service):
+            continue
+        rows.append([InlineKeyboardButton(
+            f"♻️ تمدید {account['identifier']}"[:40],
+            callback_data=f"win|renew|{service}|{account_ref(account['identifier'])}|{code}",
+        )])
+        if service not in services:
+            services.append(service)
+    rows += [[InlineKeyboardButton(
+        f"🛒 خرید اکانت جدید {SERVICE_LABEL[s]}", callback_data=f"win|buy|{s}|{code}"
+    )] for s in services]
+    await application.bot.send_message(
+        chat_id=tg_id, text=text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows),
+    )
+    await run_blocking(winback.mark_sent, message_id, _lane="db")
+    return f"sent{stage}"
+
+
+async def _run_winback(application, now: float | None = None) -> dict:
+    counts = {}
+    cfg = await run_blocking(winback.config)
+    if not cfg["enabled"] or _DATABASE_RESTORE_IN_PROGRESS.is_set() or current_maintenance_mode():
+        return counts
+    now = time.time() if now is None else now
+    for tg_id, accounts in (await run_blocking(winback.candidates, _lane="db")).items():
+        if _DATABASE_RESTORE_IN_PROGRESS.is_set() or current_maintenance_mode():
+            break
+        # Only message about services that are still on sale.
+        if not any(service_sales_enabled(a["service"]) for a in accounts):
+            continue
+        try:
+            result = await _winback_one(application, tg_id, accounts, cfg, now)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("winback check failed tg_id=%s error=%s", tg_id, type(exc).__name__)
+            result = "error"
+        counts[result] = counts.get(result, 0) + 1
+        if result.startswith("sent"):
+            await asyncio.sleep(_BROADCAST_SEND_INTERVAL_SECONDS)
+    return counts
+
+
+async def _winback_loop(application):
+    delay = 300
+    while True:
+        await asyncio.sleep(delay)
+        delay = _WINBACK_INTERVAL_SECONDS
+        try:
+            hour = datetime.now(_backup_timezone()).hour
+            if hour not in _WINBACK_HOURS:
+                delay = 3600
+                continue
+            async with _background_data_activity():
+                summary = await _run_winback(application)
+            if summary:
+                logger.info("winback scan completed summary=%s", summary)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("winback cycle failed")
+
+
 # ───────────────────── Gift codes ─────────────────────
 
 _GIFT_FAILURES: dict = {}
@@ -10924,7 +11299,7 @@ async def one_click_renew(q, context, service: str, ref: str, issued: str):
         not _coupon_code_in_session(context)
         and not is_admin(tg_id)
         and not is_reseller(tg_id)
-        and (await run_blocking(discount_codes.has_usable_code, "renew"))
+        and (await run_blocking(discount_codes.has_usable_code, "renew", tg_id=tg_id))
     ):
         await q.message.reply_text(
             "🏷 <b>کد تخفیف دارید؟</b>\n\nاگر کد تخفیف دارید، قبل از پرداخت ثبت کنید.",
@@ -11724,6 +12099,9 @@ async def post_init(application):
         _auto_renew_loop(application), name="auto-renew",
     ))
     tasks.append(asyncio.create_task(
+        _winback_loop(application), name="winback",
+    ))
+    tasks.append(asyncio.create_task(
         _server_alert_loop(application), name="server-alerts",
     ))
     for task in tasks:
@@ -11787,7 +12165,7 @@ def main():
            .pool_timeout(5.0)
            .build())
     # آموزش اتصال، پشتیبانی و عضویت اجباری؛ باید قبل از بقیهٔ هندلرها ثبت شود
-    tutorial_support.register(app, show_main_menu=start, menu_globals=globals())
+    tutorial_support.register(app, show_main_menu=start, menu_globals=globals(), content=get_content)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("verify", verify_cmd))
     app.add_handler(CommandHandler("health", health))

@@ -125,7 +125,8 @@ def _item(row) -> dict:
 
 def create_code(*, code: str, percent: int, scope: str, expires_at: str = "", service: str = "",
                 max_uses: int = 0, per_user_limit: int = 1, max_discount_toman: int = 0,
-                min_price_toman: int = 0, note: str = "", created_by: int = 0) -> dict:
+                min_price_toman: int = 0, note: str = "", created_by: int = 0,
+                owner_tg_id: int = 0) -> dict:
     code = normalize_code(code)
     if not code:
         raise DiscountError("کد باید ۳ تا ۳۲ کاراکتر و فقط شامل حروف انگلیسی، عدد، - و _ باشد.")
@@ -141,11 +142,11 @@ def create_code(*, code: str, percent: int, scope: str, expires_at: str = "", se
             cur = conn.execute(
                 """INSERT INTO discount_codes(code,percent,scope,service,expires_at,max_uses,
                        per_user_limit,max_discount_toman,min_price_toman,note,active,used_count,
-                       created_by,created_at,updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,1,0,?,?,?)""",
+                       created_by,created_at,updated_at,owner_tg_id)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,1,0,?,?,?,?)""",
                 (code, int(percent), scope, service, str(expires_at or ""), max(int(max_uses), 0),
                  max(int(per_user_limit), 0), max(int(max_discount_toman), 0),
-                 max(int(min_price_toman), 0), str(note or "")[:200], int(created_by), ts, ts),
+                 max(int(min_price_toman), 0), str(note or "")[:200], int(created_by), ts, ts, int(owner_tg_id)),
             )
             row = conn.execute("SELECT * FROM discount_codes WHERE id=?", (cur.lastrowid,)).fetchone()
     except sqlite3.IntegrityError:
@@ -177,9 +178,9 @@ def find_code(code: str) -> dict | None:
 def list_codes(offset: int = 0, limit: int = 6) -> tuple[list[dict], int]:
     conn = _connect()
     try:
-        total = int(conn.execute("SELECT COUNT(*) FROM discount_codes").fetchone()[0])
+        total = int(conn.execute("SELECT COUNT(*) FROM discount_codes WHERE owner_tg_id=0").fetchone()[0])
         rows = conn.execute(
-            "SELECT * FROM discount_codes ORDER BY id DESC LIMIT ? OFFSET ?",
+            "SELECT * FROM discount_codes WHERE owner_tg_id=0 ORDER BY id DESC LIMIT ? OFFSET ?",
             (max(int(limit), 1), max(int(offset), 0)),
         ).fetchall()
         return [_item(r) for r in rows], total
@@ -187,7 +188,7 @@ def list_codes(offset: int = 0, limit: int = 6) -> tuple[list[dict], int]:
         conn.close()
 
 
-def has_usable_code(action: str, now: datetime | None = None) -> bool:
+def has_usable_code(action: str, now: datetime | None = None, tg_id: int = 0) -> bool:
     """True when at least one active, unexpired, not exhausted code applies to ``action``.
 
     Used to decide whether to show the "have a discount code?" step at all.
@@ -196,8 +197,8 @@ def has_usable_code(action: str, now: datetime | None = None) -> bool:
     try:
         rows = conn.execute(
             """SELECT expires_at,max_uses,used_count FROM discount_codes
-               WHERE active=1 AND scope IN (?, 'both')""",
-            (str(action),),
+               WHERE active=1 AND scope IN (?, 'both') AND owner_tg_id IN (0, ?)""",
+            (str(action), int(tg_id)),
         ).fetchall()
     finally:
         conn.close()
@@ -296,6 +297,9 @@ def check_code(row: dict | None, *, tg_id: int, action: str, service: str, price
         return {"ok": False, "error": msg}
 
     if not row:
+        return fail("کد تخفیف معتبر نیست.")
+    owner = int(row.get("owner_tg_id") or 0)
+    if owner and owner != int(tg_id):
         return fail("کد تخفیف معتبر نیست.")
     if not row.get("active"):
         return fail("این کد تخفیف غیرفعال است.")

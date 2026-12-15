@@ -79,7 +79,7 @@ class AdminUiV110Tests(unittest.IsolatedAsyncioTestCase):
             "admin_gateways",
             "admin_marketing_menu",
             "admin_notification_settings",
-            "admin_broadcast_begin",
+            "cnt|home", "admin_broadcast_begin",
             "admin_tools",
         ])
         self.assertNotIn("admin_backup_settings", values)

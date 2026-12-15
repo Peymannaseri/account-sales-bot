@@ -152,35 +152,51 @@ def _app_links(svc: str, os_key: str) -> str:
     return _links([(l, u) for l, u in pairs])
 
 
-def _steps(svc: str, os_key: str) -> list[tuple[str, str]]:
-    app = _app_links(svc, os_key)
-    conn_url = _link("CONNECTIONS_URL")
-    steps: list[tuple[str, str]] = []
+# متن‌هایی که مدیر از داخل ربات ویرایش کرده است (خالی = متن پیش‌فرض)
+_CONTENT = lambda key: ""  # noqa: E731
 
-    steps.append(("نصب نرم‌افزار", f"یکی از لینک‌های زیر را باز کنید و نرم‌افزار را نصب کنید:\n{app}"))
+
+def _templates(svc: str, os_key: str) -> list[tuple[str, str, str]]:
+    """[(step id, title, default text)]; {links} and {connections} are filled in later."""
+    conn_url = _link("CONNECTIONS_URL")
+    steps: list[tuple[str, str, str]] = []
+
+    steps.append(("install", "نصب نرم‌افزار", "یکی از لینک‌های زیر را باز کنید و نرم‌افزار را نصب کنید:\n{links}"))
 
     if svc == "ovpn":
         if conn_url:
             steps.append((
-                "دانلود فایل کانکشن",
+                "get", "دانلود فایل کانکشن",
                 "فایل‌های کانکشن را از لینک زیر دانلود کنید و با نرم‌افزار OpenVPN باز کنید:\n"
-                f"🔗 {_a(conn_url, 'دانلود کانکشن‌ها')}",
+                "🔗 {connections}",
             ))
         else:
             steps.append((
-                "دریافت فایل کانکشن",
+                "get", "دریافت فایل کانکشن",
                 "فایل کانکشن (.ovpn) را از پشتیبانی یا کانال اطلاع‌رسانی دریافت کنید و با نرم‌افزار OpenVPN باز کنید.",
             ))
         steps.append((
-            "ورود و اتصال",
+            "login", "ورود و اتصال",
             "بعد از باز کردن فایل کانکشن، <b>یوزرنیم و پسورد</b> اکانتی که خریده‌اید را وارد کنید.\n"
             "برای اینکه هر بار پسورد نخواهد، گزینهٔ <i>Save password</i> را بزنید.",
         ))
     else:  # v2ray
         steps.append((
-            "دریافت لینک اشتراک",
-            "از منوی ربات روی «اکانت‌های من» بزنید و <b>لینک اشتراک (Subscription)</b> یا کانفیگ را کپی کنید. "
-            "اگر QR کد دارید، همان را هم می‌توانید استفاده کنید.",
+            "get", "دریافت لینک اشتراک",
+            "از منوی ربات روی «اکانت‌های من» بزنید، اکانت را انتخاب کنید و دکمهٔ "
+            "«📋 کپی لینک سابسکریپشن» را بزنید. برای اتصال با QR کد، مرحلهٔ بعد را ببینید.",
+        ))
+        qr_hint = {
+            "android": "در برنامه روی ➕ بزنید و گزینهٔ <b>Scan QR code</b> (اسکن) را انتخاب کنید.",
+            "ios": "در برنامه روی ➕ بزنید و گزینهٔ <b>Scan QR Code</b> را انتخاب کنید.",
+            "mac": "اگر برنامهٔ شما گزینهٔ <b>Scan QR Code</b> دارد آن را بزنید؛ وگرنه لینک را کپی کنید.",
+            "win": "در برنامه گزینهٔ اسکن QR از روی صفحه (<b>Scan QR code on screen</b>) را انتخاب کنید.",
+        }[os_key]
+        steps.append((
+            "qr", "اتصال سریع با QR کد",
+            "در ربات دکمهٔ «📷 دریافت QR کد» را بزنید.\n" + qr_hint + "\n\n"
+            "💡 اگر QR روی همین گوشی است، عکس آن را ذخیره کنید و در برنامه انتخاب تصویر از گالری "
+            "را بزنید، یا از دکمهٔ کپی لینک استفاده کنید.",
         ))
         import_hint = {
             "android": "در برنامه روی ➕ بزنید و «Import config from Clipboard» (یا «Subscription group setting» برای لینک اشتراک) را انتخاب کنید.",
@@ -188,13 +204,77 @@ def _steps(svc: str, os_key: str) -> list[tuple[str, str]]:
             "mac": "در برنامه روی ➕ بزنید و «Import from Clipboard» را انتخاب کنید.",
             "win": "در برنامه از منوی Servers گزینهٔ «Import bulk URLs from clipboard» (یا افزودن Subscription) را انتخاب کنید.",
         }[os_key]
-        steps.append(("افزودن کانفیگ", import_hint))
+        steps.append(("import", "افزودن با کپی لینک", "اگر QR را اسکن کرده‌اید، این مرحله لازم نیست.\n\n" + import_hint))
         steps.append((
-            "اتصال",
+            "connect", "اتصال",
             "کانفیگ اضافه‌شده را انتخاب کنید و دکمهٔ اتصال را بزنید. "
             "اگر لینک اشتراک دارید، بعد از تمدید یک بار «Update subscription» را بزنید.",
         ))
     return steps
+
+
+def _render(template: str, svc: str = "", os_key: str = "") -> str:
+    conn_url = _link("CONNECTIONS_URL")
+    return (
+        template.replace("{links}", _app_links(svc, os_key) if svc else "")
+        .replace("{connections}", _a(conn_url, "دانلود کانکشن‌ها") if conn_url else "")
+    )
+
+
+def _steps(svc: str, os_key: str) -> list[tuple[str, str]]:
+    return [
+        (title, _render(_CONTENT(f"tut:{svc}:{os_key}:{step_id}") or default, svc, os_key))
+        for step_id, title, default in _templates(svc, os_key)
+    ]
+
+
+TOPICS = {
+    "renew": ("🔄 تمدید، کیف پول و کد هدیه", (
+        "<b>تمدید</b>\n"
+        "«اکانت‌های من» ← اکانت ← «⚡ تمدید همین بسته»، یا «♻️ تمدید اکانت» برای انتخاب بستهٔ دیگر.\n"
+        "در OpenVPN بستهٔ جدید جایگزین باقیماندهٔ بستهٔ فعلی می‌شود.\n\n"
+        "<b>شارژ کیف پول</b>\n"
+        "«💰 کیف پول» ← «🎁 ثبت کد هدیه» و ارسال کد یا کارت هدیه. پاداش دعوت دوستان هم به کیف پول اضافه می‌شود.\n\n"
+        "<b>تمدید خودکار</b>\n"
+        "«اکانت‌های من» ← اکانت ← «🔁 فعال‌سازی تمدید خودکار از کیف پول». "
+        "پیش از برداشت پیام می‌گیرید و هر زمان می‌توانید لغو کنید.\n\n"
+        "<b>کد تخفیف</b>\n"
+        "هنگام خرید یا تمدید «ثبت کد تخفیف» را بزنید. کد هدیه و کد تخفیف دو چیز جدا هستند."
+    )),
+    "links": ("🔗 لینک اتصال یا سابسکریپشن؟", (
+        "<b>سابسکریپشن (پیشنهادی)</b>\n"
+        "یک لینک که همهٔ لوکیشن‌ها را با هم اضافه می‌کند. بعد از تمدید یا تغییر سرورها "
+        "«Update subscription» را بزنید. حجم و روز باقیمانده هم داخل برنامه دیده می‌شود.\n\n"
+        "<b>لینک اتصال (VLESS)</b>\n"
+        "فقط یک لوکیشن را اضافه می‌کند و خودکار به‌روز نمی‌شود. وقتی برنامهٔ شما سابسکریپشن "
+        "را باز نمی‌کند، یا فقط یک لوکیشن می‌خواهید، از آن استفاده کنید."
+    )),
+}
+
+
+def topic_keys() -> list[str]:
+    """The link explanation only matters when V2Ray is offered."""
+    return [k for k in TOPICS if k != "links" or "v2ray" in tutorial_services()]
+
+
+def _topic_rows() -> list[list[InlineKeyboardButton]]:
+    return [[InlineKeyboardButton(TOPICS[k][0], callback_data=f"tut|t|{k}")] for k in topic_keys()]
+
+
+def editable_items(svc: str, os_key: str) -> list[tuple[str, str, str]]:
+    """[(content key, title, default)] of one tutorial, for the admin editor."""
+    return [(f"tut:{svc}:{os_key}:{sid}", title, text) for sid, title, text in _templates(svc, os_key)]
+
+
+def topic_item(key: str) -> tuple[str, str, str]:
+    title, text = TOPICS[key]
+    return f"tut:topic:{key}", title, text
+
+
+def preview(template: str, key: str) -> str:
+    """Render an admin's text the way customers will see it."""
+    _tut, svc, rest = key.split(":", 2)
+    return _render(template) if svc == "topic" else _render(template, svc, rest.split(":")[0])
 
 
 # ───────────────────────── کیبوردها و متن‌ها ─────────────────────────
@@ -209,7 +289,7 @@ def _service_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(f"{SERVICES[s][0]} {SERVICES[s][1]}", callback_data=f"tut|s|{s}")]
         for s in tutorial_services()
     ]
-    return InlineKeyboardMarkup(_footer_rows(rows))
+    return InlineKeyboardMarkup(_footer_rows(rows + _topic_rows()))
 
 
 def _os_keyboard(svc: str) -> InlineKeyboardMarkup:
@@ -219,6 +299,8 @@ def _os_keyboard(svc: str) -> InlineKeyboardMarkup:
     ]
     if len(tutorial_services()) > 1:
         rows.append([InlineKeyboardButton("↩️ انتخاب سرویس", callback_data=CB_TUT_HOME)])
+    else:
+        rows.extend(_topic_rows())
     return InlineKeyboardMarkup(_footer_rows(rows))
 
 
@@ -275,6 +357,16 @@ async def tutorial_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _safe_edit(q, _os_prompt(svcs[0]), _os_keyboard(svcs[0]))
         else:
             await _safe_edit(q, "🎓 <b>آموزش اتصال</b>\nسرویس خود را انتخاب کنید:", _service_keyboard())
+        return
+
+    if len(parts) == 3 and parts[1] == "t" and parts[2] in TOPICS:
+        key, title, default = topic_item(parts[2])
+        await _safe_edit(
+            q, f"<b>{title}</b>\n\n{_render(_CONTENT(key) or default)}",
+            InlineKeyboardMarkup(_footer_rows(
+                [[InlineKeyboardButton("🔙 آموزش‌ها", callback_data=CB_TUT_HOME)]]
+            )),
+        )
         return
 
     if len(parts) == 3 and parts[1] == "s" and parts[2] in SERVICES:
@@ -478,13 +570,15 @@ def _adapter_for_menu(g: dict):
 
 
 # ───────────────────────── ثبت در اپلیکیشن ─────────────────────────
-def register(app, *, show_main_menu=None, menu_globals: dict | None = None) -> None:
+def register(app, *, show_main_menu=None, menu_globals: dict | None = None, content=None) -> None:
     """
     show_main_menu : تابع async (update, context) برای نمایش منو بعد از تأیید عضویت (اختیاری)
     menu_globals   : globals() ماژول bot.py — در حالت پچ، خودکار این‌ها را وصل می‌کند:
                      main_menu_keyboard (افزودن دکمه‌ها)، show_main_menu و is_admin (ادمین‌های داینامیک)
     """
-    global _ADMIN_HOOK
+    global _ADMIN_HOOK, _CONTENT
+    if content is not None:
+        _CONTENT = content
     if menu_globals is not None:
         if callable(menu_globals.get("is_admin")):
             _ADMIN_HOOK = menu_globals["is_admin"]

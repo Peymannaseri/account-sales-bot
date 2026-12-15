@@ -116,7 +116,8 @@ def build(start: str, end: str, tz, plans: dict | None = None) -> dict:
             "date": local.date(), "time": local.strftime("%H:%M"),
             "service": SERVICES.get(item["service"], item["service"]),
             "action": item["action"], "package": label, "price": price,
-            "code": item.get("coupon_code") or "",
+            "code": ("WINBACK" if str(item.get("coupon_code") or "").startswith("WB-")
+                     else item.get("coupon_code") or ""),
             "coupon_discount": int(item.get("coupon_discount_toman") or 0),
             "discount": int(item.get("coupon_discount_toman") or 0) + int(item["referral_discount_toman"] or 0),
             "cash": int(item["gateway_toman"] or 0), "wallet": int(item["wallet_used_toman"] or 0),
