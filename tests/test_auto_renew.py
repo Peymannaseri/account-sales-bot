@@ -142,6 +142,16 @@ class AutoRenewFlowTests(unittest.IsolatedAsyncioTestCase):
             await bot.one_click_renew(query, context, "v2ray", ref, "1000")
         order.assert_awaited_once()
 
+    async def test_one_click_keeps_session_coupon(self):
+        query = SimpleNamespace(
+            from_user=SimpleNamespace(id=self.TG), message=SimpleNamespace(reply_text=AsyncMock())
+        )
+        context = SimpleNamespace(user_data={"coupon": {"code": "KEEP10", "ts": time.time()}})
+        with patch.object(bot, "start_order_message", AsyncMock()) as order:
+            await bot.one_click_renew(query, context, "v2ray", bot.account_ref(self.NAME), "1000")
+        order.assert_awaited_once()
+        self.assertEqual(context.user_data["coupon"]["code"], "KEEP10")
+
     def test_manual_renewal_closes_the_period(self):
         storage.update_auto_renewal(self.TG, "v2ray", self.NAME, last_expiry=5, notice_cycle="5")
         storage.note_account_renewed(self.TG, "v2ray", self.NAME, 123)

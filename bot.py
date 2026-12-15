@@ -1215,7 +1215,7 @@ def v2ray_link_rows(identifier: str, sub_url: str) -> list:
     rows = []
     if sub_url and len(sub_url) <= 256:
         rows.append([InlineKeyboardButton("📋 کپی لینک سابسکریپشن", copy_text=CopyTextButton(sub_url))])
-    rows.append([InlineKeyboardButton("📷 دریافت QR کد", callback_data=f"qr|{account_ref(identifier)}|s")])
+    rows.append([InlineKeyboardButton("📷 دریافت QR کد اتصال", callback_data=f"qr|{account_ref(identifier)}|0")])
     return rows
 
 
@@ -1236,9 +1236,10 @@ async def send_v2ray_qr(message, tg_id: int, ref: str, which: str):
     account = await run_blocking(_account_record, tg_id, "v2ray", identifier, _lane="xui")
     sub_url = str(account.get("sub_url") or "")
     links = [str(x) for x in account.get("links") or []]
-    index = None if which == "s" else int(which)
-    if index is None:
-        data, title = sub_url, "لینک سابسکریپشن (همه لوکیشن‌ها)"
+    # The QR code is always the connection (VLESS) link; old "s" buttons map to the first one.
+    index = 0 if which == "s" else int(which)
+    if not links and sub_url and index == 0:
+        data, title = sub_url, "لینک اتصال"
     elif 0 <= index < len(links):
         data, title = links[index], _vless_location_label(links[index], index)
     else:
@@ -1250,15 +1251,15 @@ async def send_v2ray_qr(message, tg_id: int, ref: str, which: str):
         return
     rows = []
     if len(data) <= 256:
-        rows.append([InlineKeyboardButton("📋 کپی لینک", copy_text=CopyTextButton(data))])
+        rows.append([InlineKeyboardButton("📋 کپی لینک اتصال", copy_text=CopyTextButton(data))])
+    if sub_url and len(sub_url) <= 256 and sub_url != data:
+        rows.append([InlineKeyboardButton("📋 کپی لینک سابسکریپشن", copy_text=CopyTextButton(sub_url))])
     buttons = [
         InlineKeyboardButton(
             f"📷 {_vless_location_label(link, i)}"[:40], callback_data=f"qr|{ref}|{i}"
         )
         for i, link in enumerate(links[:20]) if i != index
     ]
-    if index is not None and sub_url:
-        buttons.insert(0, InlineKeyboardButton("📷 سابسکریپشن", callback_data=f"qr|{ref}|s"))
     rows += [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
     caption = f"📷 <b>{html.escape(title)}</b>\n<code>{html.escape(identifier)}</code>"
     # Long VLESS links do not fit a copy button; show them as tap-to-copy text.
@@ -10850,7 +10851,25 @@ async def one_click_renew(q, context, service: str, ref: str, issued: str):
             parse_mode="HTML", reply_markup=plans_keyboard("renew", service),
         )
         return
-    context.user_data.pop("coupon", None)
+    # Same "do you have a discount code?" step as a normal renewal; a code already
+    # entered in this session is kept.
+    plan_ref = f"renew|{service}|{plan_key}"
+    if (
+        not _coupon_code_in_session(context)
+        and not is_admin(tg_id)
+        and not is_reseller(tg_id)
+        and (await run_blocking(discount_codes.has_usable_code, "renew"))
+    ):
+        await q.message.reply_text(
+            "🏷 <b>کد تخفیف دارید؟</b>\n\nاگر کد تخفیف دارید، قبل از پرداخت ثبت کنید.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🏷 ثبت کد تخفیف", callback_data=f"cp|h|{plan_ref}")],
+                [InlineKeyboardButton("➡️ ادامه بدون کد", callback_data=f"cp|s|{plan_ref}")],
+            ]),
+        )
+        return
+    context.user_data["coupon_asked"] = plan_ref
     await start_order_message(q.message, context, tg_id, service, "renew", plan_key, identifier)
 
 

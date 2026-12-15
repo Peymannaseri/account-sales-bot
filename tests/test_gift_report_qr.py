@@ -88,6 +88,11 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(len(sent["caption"]), 1024)
         keyboard = bot.v2ray_delivery_keyboard("qr-user", "https://example.com/sub/abc")
         self.assertEqual(keyboard.inline_keyboard[0][0].copy_text.text, "https://example.com/sub/abc")
+        # The QR button encodes the connection link (first config), never the subscription URL.
+        self.assertTrue(keyboard.inline_keyboard[1][0].callback_data.endswith("|0"))
+        with patch.object(bot, "qr_png", return_value=b"\x89PNG") as make:
+            await bot.send_v2ray_qr(message, 920200, bot.account_ref("qr-user"), "s")
+        make.assert_called_once_with(link)
 
     async def test_redeem_and_admin_creation_messages(self):
         admin = SimpleNamespace(reply_text=AsyncMock())
