@@ -187,6 +187,7 @@ install_python_runtime() {
     "$INSTALL_DIR/renewal.py" \
     "$INSTALL_DIR/gift_codes.py" \
     "$INSTALL_DIR/sales_report.py" \
+    "$INSTALL_DIR/server_alerts.py" \
     "$INSTALL_DIR/user_admin.py" \
     "$INSTALL_DIR/account_cleanup.py" \
     "$INSTALL_DIR/discount_codes.py" \

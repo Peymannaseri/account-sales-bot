@@ -36,6 +36,7 @@ from config import (
     BOT_DUPLICATE_CALLBACK_COOLDOWN, HEARTBEAT_INTERVAL_SECONDS,
     HEALTH_PROBE_INTERVAL_SECONDS, WATCHDOG_ENABLED, WATCHDOG_STALE_SECONDS,
     BACKUP_KEEP, MAINTENANCE_MESSAGE, ACCOUNT_CLEANUP_INTERVAL_HOURS,
+    SERVER_ALERT_INTERVAL_MINUTES,
 )
 from app_settings import (
     APP_SETTINGS, APP_TIMEZONE,
@@ -71,6 +72,7 @@ from storage import (
     update_user_profile, get_user_profile, record_transaction, list_transactions,
     list_known_users, search_known_users, admin_adjust_wallet,
     mark_user_started, list_broadcast_recipient_ids, broadcast_recipient_count,
+    broadcast_segment_counts,
     get_user_admin_summary, list_user_transactions,
     record_admin_audit, list_admin_audit, maintenance_mode, set_maintenance_mode,
     auto_backup_enabled, set_auto_backup_enabled, auto_backup_status,
@@ -99,6 +101,7 @@ from storage import (
 )
 import account_cleanup
 import renewal
+import server_alerts
 import gift_codes
 import sales_report
 from services import mikrotik
@@ -2608,6 +2611,42 @@ async def _database_restore_busy_reply(update: Update) -> bool:
     return True
 
 
+BROADCAST_SEGMENT_LABELS = {
+    "all": "👥 همه کاربران",
+    "buyers": "🛒 خریداران",
+    "never": "🆕 هرگز خرید نکرده‌اند",
+    "test_only": "🧪 فقط اکانت تست گرفته‌اند",
+    "lapsed": "💤 خریدار قدیمی (۳۰ روز بدون خرید)",
+    "expiring": "⏳ اکانتشان تمام شده یا رو به اتمام است",
+    "wallet": "💰 موجودی کیف پول دارند",
+}
+
+
+def _broadcast_intro_text(segment: str = "all", count: int | None = None) -> str:
+    text = (
+        "📢 <b>ارسال پیام عمومی در ربات</b>\n\n"
+        "ابتدا در صورت نیاز مخاطبان را انتخاب کنید (پیش‌فرض: همه کاربران)، "
+        "سپس متن دلخواه را در یک پیام ارسال کنید. همان پیام با قالب‌بندی فعلی، "
+        "بدون برچسب Forward و بدون تغییر ارسال می‌شود.\n\n"
+        "پیش از شروع ارسال، تعداد مخاطبان و مرحله تأیید نهایی نمایش داده خواهد شد."
+    )
+    label = BROADCAST_SEGMENT_LABELS.get(segment, BROADCAST_SEGMENT_LABELS["all"])
+    text += f"\n\n🎯 <b>مخاطبان:</b> {label}"
+    if count is not None:
+        text += f" — <b>{int(count):,}</b> نفر"
+    return text
+
+
+def _broadcast_segment_keyboard(counts: dict | None = None, current: str = "all"):
+    rows = []
+    for key, label in BROADCAST_SEGMENT_LABELS.items():
+        mark = "✅ " if key == current else ""
+        suffix = f" ({counts[key]:,})" if counts and key in counts else ""
+        rows.append([InlineKeyboardButton(f"{mark}{label}{suffix}"[:60], callback_data=f"admin_broadcast_seg|{key}")])
+    rows.append([InlineKeyboardButton("❌ انصراف", callback_data="admin_broadcast_cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
 def _active_public_broadcast(application):
     task = getattr(application, "bot_data", {}).get("public_broadcast_task")
     return task if task is not None and not task.done() else None
@@ -2673,7 +2712,7 @@ async def _copy_public_broadcast_message(
 
 async def _run_public_broadcast(
     application, *, admin_tg_id: int, source_chat_id: int,
-    source_message_id: int, text_length: int, text_sha256: str,
+    source_message_id: int, text_length: int, text_sha256: str, segment: str = "all",
 ):
     sent = 0
     failed = 0
@@ -2683,6 +2722,7 @@ async def _run_public_broadcast(
         recipients = await run_blocking(
             list_broadcast_recipient_ids,
             exclude_tg_ids=(int(admin_tg_id),),
+            segment=segment,
             _lane="db",
         )
         for target_tg_id in recipients:
@@ -2706,6 +2746,7 @@ async def _run_public_broadcast(
                 action="public_broadcast_completed",
                 meta={
                     "recipients": len(recipients),
+                    "segment": segment,
                     "sent": sent,
                     "failed": failed,
                     "failure_types": failures,
@@ -4406,18 +4447,33 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 return
             context.user_data.clear()
-            context.user_data["awaiting"] = {"kind": "admin_broadcast_message"}
+            context.user_data["awaiting"] = {"kind": "admin_broadcast_message", "segment": "all"}
+            counts = await run_blocking(
+                broadcast_segment_counts, exclude_tg_ids=(int(q.from_user.id),), _lane="db"
+            )
             await q.message.edit_text(
-                admin_rtl_text(
-                    "📢 <b>ارسال پیام عمومی در ربات</b>\n\n"
-                    "متن دلخواه را در یک پیام ارسال کنید. همان پیام با قالب‌بندی فعلی، "
-                    "بدون برچسب Forward و بدون تغییر برای کاربران ارسال می‌شود.\n\n"
-                    "پیش از شروع ارسال، تعداد مخاطبان و مرحله تأیید نهایی نمایش داده خواهد شد."
-                ),
+                admin_rtl_text(_broadcast_intro_text("all", counts.get("all"))),
                 parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("❌ انصراف", callback_data="admin_broadcast_cancel")
-                ]]),
+                reply_markup=_broadcast_segment_keyboard(counts, "all"),
+            )
+            return
+
+        if parts[0] == "admin_broadcast_seg" and len(parts) == 2:
+            if not is_admin(q.from_user.id):
+                return
+            segment = parts[1] if parts[1] in BROADCAST_SEGMENT_LABELS else "all"
+            awaiting = dict(context.user_data.get("awaiting") or {})
+            if awaiting.get("kind") != "admin_broadcast_message":
+                awaiting = {"kind": "admin_broadcast_message"}
+            awaiting["segment"] = segment
+            context.user_data["awaiting"] = awaiting
+            counts = await run_blocking(
+                broadcast_segment_counts, exclude_tg_ids=(int(q.from_user.id),), _lane="db"
+            )
+            await q.message.edit_text(
+                admin_rtl_text(_broadcast_intro_text(segment, counts.get(segment))),
+                parse_mode="HTML",
+                reply_markup=_broadcast_segment_keyboard(counts, segment),
             )
             return
 
@@ -4467,6 +4523,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 source_message_id=int(draft["source_message_id"]),
                 text_length=int(draft.get("text_length") or 0),
                 text_sha256=str(draft.get("text_sha256") or ""),
+                segment=str(draft.get("segment") or "all"),
             )
             try:
                 task = context.application.create_task(
@@ -4480,6 +4537,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.message.edit_text(
                 admin_rtl_text(
                     "⏳ <b>ارسال پیام عمومی شروع شد</b>\n\n"
+                    f"مخاطبان: {BROADCAST_SEGMENT_LABELS.get(str(draft.get('segment') or 'all'), '')}\n"
                     f"تعداد مخاطبان: <b>{recipient_count:,}</b>\n"
                     "ارسال در پس‌زمینه و با سرعت کنترل‌شده انجام می‌شود؛ "
                     "پس از پایان، گزارش نتیجه برای شما ارسال خواهد شد."
@@ -7533,14 +7591,20 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["awaiting"] = awaiting
             await update.message.reply_text("❌ متن پیام نمی‌تواند خالی باشد.")
             return
+        segment = str(awaiting.get("segment") or "all")
+        if segment not in BROADCAST_SEGMENT_LABELS:
+            segment = "all"
         recipient_count = await run_blocking(
             broadcast_recipient_count,
             exclude_tg_ids=(int(update.effective_user.id),),
+            segment=segment,
             _lane="db",
         )
         if recipient_count <= 0:
             context.user_data.pop("awaiting", None)
             await update.message.reply_text(
+                "⚠️ هیچ کاربری در این گروه برای دریافت پیام وجود ندارد."
+                if segment != "all" else
                 "⚠️ هنوز هیچ کاربری برای دریافت پیام عمومی ثبت نشده است.",
                 reply_markup=InlineKeyboardMarkup([[
                     InlineKeyboardButton("🔙 تنظیمات", callback_data="admin_settings_menu")
@@ -7566,6 +7630,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "source_chat_id": source_chat_id,
             "source_message_id": source_message_id,
             "recipient_count": int(recipient_count),
+            "segment": segment,
             "text_length": len(original_text),
             "text_sha256": hashlib.sha256(original_text.encode("utf-8")).hexdigest(),
             "created_monotonic": time.monotonic(),
@@ -7574,6 +7639,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             admin_rtl_text(
                 "⚠️ <b>تأیید ارسال پیام عمومی</b>\n\n"
                 "پیام بالا عیناً و بدون تغییر ارسال می‌شود.\n"
+                f"گروه مخاطب: {BROADCAST_SEGMENT_LABELS[segment]}\n"
                 f"تعداد مخاطبان: <b>{int(recipient_count):,}</b>\n"
                 f"تعداد نویسه‌های متن: <b>{len(original_text):,}</b>\n\n"
                 "آیا ارسال شروع شود؟"
@@ -11103,6 +11169,76 @@ async def _auto_renew_loop(application):
             logger.exception("auto renewal cycle failed")
 
 
+# ───────────────────── Server down / recovered alerts ─────────────────────
+
+_SERVER_ALERT_NAMES = {"mikrotik": ("openvpn", "MikroTik (OpenVPN)"), "xui": ("v2ray", "3x-ui (V2Ray)")}
+_SERVER_ALERTS = server_alerts.ServerAlertTracker()
+
+
+def _server_alert_text(kind: str, label: str, seconds: float, detail: str) -> str:
+    safe_detail = html.escape(str(detail or "-")[:200])
+    if kind == "down":
+        return (
+            f"🔴 <b>سرور پاسخ نمی‌دهد: {label}</b>\n\n"
+            f"خطا: <code>{safe_detail}</code>\n"
+            "فروش و تحویل این سرویس تا برگشتن سرور ممکن است با خطا روبه‌رو شود. "
+            "به‌محض اتصال دوباره پیام می‌دهم."
+        )
+    if kind == "still_down":
+        return (
+            f"🔴 <b>هنوز قطع است: {label}</b>\n\n"
+            f"مدت قطعی: {_human_duration(seconds)}\nخطا: <code>{safe_detail}</code>"
+        )
+    return f"🟢 <b>سرور دوباره وصل شد: {label}</b>\n\nمدت قطعی: {_human_duration(seconds)}"
+
+
+async def _server_alert_check(application, tracker=None, now: float | None = None) -> list[str]:
+    """Probes the servers once and tells admins about changes. Returns the sent kinds."""
+    tracker = tracker or _SERVER_ALERTS
+    now = time.time() if now is None else now
+    snap, _db = await live_health_snapshot()
+    health = dict(snap.get("service_health") or {})
+    failing = [
+        name for name, (service, _label) in _SERVER_ALERT_NAMES.items()
+        if service_sales_enabled(service) and name in health and not health[name].get("ok")
+    ]
+    if failing:
+        # One failed probe is often a blip; look again before waking the admins.
+        await asyncio.sleep(60)
+        snap, _db = await live_health_snapshot()
+        health = dict(snap.get("service_health") or {})
+    sent = []
+    context = SimpleNamespace(bot=application.bot)
+    for name, (service, label) in _SERVER_ALERT_NAMES.items():
+        if not service_sales_enabled(service) or name not in health:
+            tracker.forget(name)
+            continue
+        item = health[name]
+        event = tracker.update(name, bool(item.get("ok")), now)
+        if not event:
+            continue
+        kind, seconds = event
+        await notify_admins(context, _server_alert_text(kind, label, seconds, item.get("detail", "")))
+        sent.append(kind)
+    return sent
+
+
+async def _server_alert_loop(application):
+    if SERVER_ALERT_INTERVAL_MINUTES <= 0:
+        return
+    await asyncio.sleep(90)
+    while True:
+        try:
+            if not _DATABASE_RESTORE_IN_PROGRESS.is_set():
+                async with _background_data_activity():
+                    await _server_alert_check(application)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("server alert check failed")
+        await asyncio.sleep(SERVER_ALERT_INTERVAL_MINUTES * 60)
+
+
 # ───────────────────── Orphan account cleanup ─────────────────────
 # Removes local account rows whose user/client no longer exists on the server
 # (deleted by hand on MikroTik User Manager or 3x-ui). Never touches the servers.
@@ -11586,6 +11722,9 @@ async def post_init(application):
     ))
     tasks.append(asyncio.create_task(
         _auto_renew_loop(application), name="auto-renew",
+    ))
+    tasks.append(asyncio.create_task(
+        _server_alert_loop(application), name="server-alerts",
     ))
     for task in tasks:
         task.add_done_callback(

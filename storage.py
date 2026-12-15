@@ -724,7 +724,57 @@ def mark_user_started(tg_id: int) -> str:
         return started_at
 
 
-def list_broadcast_recipient_ids(*, exclude_tg_ids=()) -> list[int]:
+BROADCAST_SEGMENTS = ("all", "buyers", "never", "test_only", "lapsed", "expiring", "wallet")
+
+_LIVE_ORDER = (
+    "SELECT 1 FROM transactions t WHERE t.tg_id=users.tg_id "
+    "AND t.order_id NOT IN (SELECT order_id FROM cancelled_orders)"
+)
+
+
+def _broadcast_segment_sql(segment: str, now: datetime | None = None) -> tuple[str, tuple]:
+    """Extra WHERE clause (and params) that narrows the broadcast audience."""
+    now = now or datetime.now(timezone.utc)
+    segment = str(segment or "all")
+    if segment == "all":
+        return "", ()
+    if segment == "buyers":
+        return f" AND EXISTS ({_LIVE_ORDER})", ()
+    if segment == "never":
+        return f" AND NOT EXISTS ({_LIVE_ORDER})", ()
+    if segment == "test_only":
+        return (
+            f" AND (test_openvpn=1 OR test_v2ray=1) AND NOT EXISTS ({_LIVE_ORDER})",
+            (),
+        )
+    if segment == "lapsed":
+        # Bought before, but nothing in the last 30 days.
+        cutoff = (now - timedelta(days=30)).isoformat()
+        return (
+            f" AND EXISTS ({_LIVE_ORDER}) AND NOT EXISTS ({_LIVE_ORDER} AND t.created_at>=?)",
+            (cutoff,),
+        )
+    if segment == "expiring":
+        # Warned or expired in the last 5 days and has not bought anything since.
+        cutoff = (now - timedelta(days=5)).isoformat()
+        return (
+            " AND EXISTS (SELECT 1 FROM accounts a JOIN account_expiry_notifications n "
+            "ON n.account_id=a.id WHERE a.tg_id=users.tg_id AND ("
+            "(n.warning_sent_at>=? AND NOT EXISTS ("
+            f"{_LIVE_ORDER} AND t.created_at>n.warning_sent_at)) OR "
+            "(n.expired_sent_at>=? AND NOT EXISTS ("
+            f"{_LIVE_ORDER} AND t.created_at>n.expired_sent_at))))",
+            (cutoff, cutoff),
+        )
+    if segment == "wallet":
+        return (
+            " AND EXISTS (SELECT 1 FROM wallets w WHERE w.tg_id=users.tg_id AND w.balance_toman>0)",
+            (),
+        )
+    raise ValueError("بخش مخاطب نامعتبر است")
+
+
+def _broadcast_where(exclude_tg_ids, segment: str) -> tuple[str, tuple]:
     excluded = sorted({
         int(value)
         for value in (exclude_tg_ids or ())
@@ -736,6 +786,12 @@ def list_broadcast_recipient_ids(*, exclude_tg_ids=()) -> list[int]:
         placeholders = ",".join("?" for _ in excluded)
         where += f" AND tg_id NOT IN ({placeholders})"
         params = tuple(excluded)
+    extra, extra_params = _broadcast_segment_sql(segment)
+    return where + extra, params + extra_params
+
+
+def list_broadcast_recipient_ids(*, exclude_tg_ids=(), segment: str = "all") -> list[int]:
+    where, params = _broadcast_where(exclude_tg_ids, segment)
     conn = _connect()
     try:
         return [
@@ -748,18 +804,8 @@ def list_broadcast_recipient_ids(*, exclude_tg_ids=()) -> list[int]:
         conn.close()
 
 
-def broadcast_recipient_count(*, exclude_tg_ids=()) -> int:
-    excluded = sorted({
-        int(value)
-        for value in (exclude_tg_ids or ())
-        if str(value or "").strip().lstrip("-").isdigit() and int(value) > 0
-    })
-    where = "WHERE bot_started_at!=''"
-    params: tuple = ()
-    if excluded:
-        placeholders = ",".join("?" for _ in excluded)
-        where += f" AND tg_id NOT IN ({placeholders})"
-        params = tuple(excluded)
+def broadcast_recipient_count(*, exclude_tg_ids=(), segment: str = "all") -> int:
+    where, params = _broadcast_where(exclude_tg_ids, segment)
     conn = _connect()
     try:
         return int(
@@ -767,6 +813,14 @@ def broadcast_recipient_count(*, exclude_tg_ids=()) -> int:
         )
     finally:
         conn.close()
+
+
+def broadcast_segment_counts(*, exclude_tg_ids=()) -> dict:
+    return {
+        key: broadcast_recipient_count(exclude_tg_ids=exclude_tg_ids, segment=key)
+        for key in BROADCAST_SEGMENTS
+    }
+
 
 def get_user_profile(tg_id: int) -> dict:
     conn = _connect()
