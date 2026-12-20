@@ -7331,7 +7331,7 @@ async def admin_link_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         profile = info.get("profile") or ""
         
         await run_blocking(
-            storage.upsert_account,
+            upsert_account,
             target_tg_id,
             "openvpn",
             matched_name,

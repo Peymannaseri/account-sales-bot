@@ -28,6 +28,7 @@ for test_file in \
   test_discount_codes.py \
   test_plan_categories.py \
   test_auto_renew.py \
+  test_link_user.py \
   test_winback_content.py \
   test_gift_report_qr.py \
   test_broadcast_segments.py \
