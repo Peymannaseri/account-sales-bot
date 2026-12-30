@@ -33,7 +33,8 @@ for test_file in \
   test_gift_report_qr.py \
   test_broadcast_segments.py \
   test_server_alerts.py \
-  test_public_release.py
+  test_public_release.py \
+  test_admin_usage.py
 do
   python3 -m unittest discover -s tests -p "$test_file"
 done

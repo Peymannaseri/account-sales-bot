@@ -3927,6 +3927,64 @@ def _uadm_account_text(service: str, tg_id: int, identifier: str, account: dict)
     return text
 
 
+def _admin_v2ray_usage_text(st: dict) -> str:
+    total = int(st.get("total_bytes") or 0)
+    expiry = int(st.get("expiry_ms") or 0)
+    seconds = max(float(st.get("remaining_days_float") or 0), 0) * 86400
+    days, hours = int(seconds // 86400), int((seconds % 86400) // 3600)
+    if st.get("waiting_first_use"):
+        time_value = f"{math.ceil(seconds / 86400)} روز (از اولین استفاده)"
+    elif expiry == 0:
+        time_value = "نامحدود"
+    elif seconds <= 0:
+        time_value = "پایان یافته"
+    elif days and hours:
+        time_value = f"{days} روز و {hours} ساعت"
+    elif days:
+        time_value = f"{days} روز"
+    elif hours:
+        time_value = f"{hours} ساعت"
+    else:
+        time_value = "کمتر از یک ساعت"
+
+    if not st.get("enabled", True):
+        state = "⛔ غیرفعال روی پنل"
+    elif st.get("waiting_first_use"):
+        state = "🟡 فعال نشده"
+    elif st.get("active"):
+        state = "✅ فعال"
+    else:
+        state = "❌ منقضی"
+
+    return (
+        "📊 <b>حجم و زمان</b>\n"
+        f"📦 حجم کل: <b>{human_bytes(total) if total > 0 else 'نامحدود'}</b>\n"
+        f"📉 مصرف‌شده: <b>{human_bytes(st.get('used_bytes') or 0)}</b>\n"
+        f"🔋 حجم باقی‌مانده: <b>{human_bytes(st.get('remaining_bytes') or 0) if total > 0 else 'نامحدود'}</b>\n"
+        f"⏳ زمان باقی‌مانده: <b>{time_value}</b>\n"
+        f"📌 وضعیت بسته: <b>{state}</b>"
+    )
+
+
+async def _admin_usage_text(service: str, identifier: str, account: dict) -> str:
+    """Live volume/time block for admin account screens.
+
+    A panel outage must not hide the management buttons, so errors become text.
+    """
+    try:
+        if service == "openvpn":
+            info = await run_blocking_retry(
+                mikrotik.fetch_usage_and_expiry, identifier, retries=0, _lane="mikrotik")
+            if not info.get("found"):
+                return "⚠️ این اکانت در User Manager پیدا نشد."
+            return render_openvpn_status(info, identifier, account)
+        status = await run_blocking_retry(XUIClient().status, identifier, retries=0, _lane="xui")
+        return _admin_v2ray_usage_text(status)
+    except Exception as e:
+        logger.warning("admin usage lookup failed service=%s identifier=%s: %s", service, identifier, e)
+        return "⚠️ دریافت حجم و زمان از سرور ممکن نشد؛ کمی بعد دوباره اکانت را باز کنید."
+
+
 def _uadm_account_kb(service: str, tg_id: int, ref: str, account: dict):
     base = f"{service}|{tg_id}|{ref}"
     disabled = bool(account.get("admin_disabled"))
@@ -3951,8 +4009,9 @@ async def _uadm_resolve(tg_id: int, service: str, ref: str):
 
 async def _uadm_show_account(q, service: str, tg_id: int, ref: str):
     identifier, account = await _uadm_resolve(tg_id, service, ref)
+    usage = await _admin_usage_text(service, identifier, account)
     await q.message.edit_text(
-        admin_rtl_text(_uadm_account_text(service, tg_id, identifier, account)),
+        admin_rtl_text(_uadm_account_text(service, tg_id, identifier, account) + "\n" + usage),
         parse_mode="HTML", reply_markup=_uadm_account_kb(service, tg_id, ref, account),
     )
 
@@ -6332,6 +6391,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             header = q.message.text_html or q.message.text or ""
             header = header.split("\n\n🔐 <b>اطلاعات کامل اکانت</b>", 1)[0]
             detail = "\n\n🔐 <b>اطلاعات کامل اکانت</b>\n"
+            # Notification messages keep their compact form; the admin panel shows live usage.
+            if not notification_view:
+                usage = await _admin_usage_text(service, identifier, account)
+                detail += admin_rtl_text(usage) + "\n\n"
             if service == "openvpn":
                 username = str(account.get("username") or identifier)
                 password = str(account.get("password") or "")
