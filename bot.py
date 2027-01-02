@@ -81,7 +81,7 @@ from storage import (
     admin_dashboard_stats, admin_referral_stats,
     get_referral_settings, set_referral_percent,
     list_service_sale_plans, create_sale_plan,
-    update_sale_plan, delete_sale_plan,
+    update_sale_plan, delete_sale_plan, set_sale_plan_enabled,
     update_trial_plan, set_trial_plan_enabled,
     list_admin_pending_payments, get_admin_pending_payment_by_id,
     create_card_transfer_request, get_card_transfer_request,
@@ -704,6 +704,9 @@ def _resolve_admin_plan_ref(service: str, ref: str) -> str:
     return matches[0]
 
 
+PLAN_DISABLED_TEXT = "⚠️ فروش این بسته در حال حاضر غیرفعال است؛ لطفاً بسته دیگری انتخاب کنید."
+
+
 def _plan_duration_text(plan: dict) -> str:
     months = int(plan.get("months") or 0)
     if months > 0:
@@ -816,7 +819,7 @@ def _plans_back_code(back_callback: str | None) -> str:
 
 def plans_prompt(service: str, text: str = "📦 پلن موردنظر را انتخاب کنید:", ptype: str | None = None) -> str:
     """Selection prompt, with the volume-plan note when volume plans are on offer."""
-    registry = plans_for(service)
+    registry = plans_module.on_sale(plans_for(service))
     if ptype in (None, plans_module.TYPE_VOLUME) and plans_module.TYPE_VOLUME in plans_module.plan_types(registry):
         return f"{text}\n\n{plans_module.VOLUME_PLAN_NOTE}"
     return text
@@ -827,7 +830,7 @@ def plans_keyboard(
     ptype: str | None = None, duration: str | None = None,
 ):
     """Category -> duration -> plan picker. A step with a single choice is skipped."""
-    registry = plans_for(service)
+    registry = plans_module.on_sale(plans_for(service))
     default_back = back_callback or f"svc|{service}"
     b = _plans_back_code(back_callback)
     types = plans_module.plan_types(registry)
@@ -1119,7 +1122,7 @@ def _same_plan(service: str, account: dict):
     if not plan_key or (account or {}).get("is_test"):
         return "", None
     plan = plans_for(service).get(plan_key)
-    return (plan_key, plan) if plan else ("", None)
+    return (plan_key, plan) if plan and plan.get("enabled", True) else ("", None)
 
 
 def auto_renew_button(service: str, identifier: str, enabled: bool):
@@ -2877,7 +2880,7 @@ def _admin_plan_list_keyboard(service: str | int, page: int | None = None, page_
     for key in keys[start:start + page_size]:
         plan = registry[key]
         rows.append([InlineKeyboardButton(
-            f"📦 {_gb_text(plan, True)} | {_plan_duration_text(plan)} | {int(plan['price_toman']):,}"[:64],
+            f"{'📦' if plan.get('enabled', True) else '⛔'} {_gb_text(plan, True)} | {_plan_duration_text(plan)} | {int(plan['price_toman']):,}"[:64],
             callback_data=f"admin_plan_view|{service}|{admin_plan_ref(key, service)}",
         )])
     nav = []
@@ -2999,6 +3002,7 @@ async def show_admin_plan_detail(
         return
     await message.edit_text(
         f"📦 <b>مشخصات بسته {SERVICE_LABEL[service]}</b>\n\n"
+        f"وضعیت: <b>{'✅ فعال' if plan.get('enabled', True) else '⛔ غیرفعال'}</b>\n"
         f"حجم: <b>{_gb_text(plan)}</b>\n"
         f"مدت: <b>{html.escape(_plan_duration_text(plan))}</b>"
         + (f" — {int(plan['days'])} روز" if int(plan.get("months") or 0) > 0 else "") + "\n"
@@ -3012,6 +3016,10 @@ async def show_admin_plan_detail(
             ],
             [InlineKeyboardButton("✏️ قیمت", callback_data=f"admin_plan_edit|{service}|{plan_ref}|price_toman")],
             *([[InlineKeyboardButton("✏️ پکیج MikroTik", callback_data=f"admin_plan_edit|{service}|{plan_ref}|openvpn_profile")]] if service == "openvpn" else []),
+            [InlineKeyboardButton(
+                "⛔ غیرفعال‌کردن" if plan.get("enabled", True) else "✅ فعال‌کردن",
+                callback_data=f"admin_plan_toggle|{service}|{plan_ref}|{0 if plan.get('enabled', True) else 1}",
+            )],
             [InlineKeyboardButton("🗑 حذف بسته", callback_data=f"admin_plan_delete|{service}|{plan_ref}")],
             [InlineKeyboardButton("🔙 بسته‌ها", callback_data=f"admin_plans_service|{service}|0")],
         ]),
@@ -5504,6 +5512,26 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_admin_plan_detail(q.message, q.from_user.id, service, plan_key)
             return
 
+        if parts[0] == "admin_plan_toggle" and len(parts) == 4:
+            if not is_admin(q.from_user.id):
+                return
+            service, plan_ref = parts[1], parts[2]
+            if service not in {"openvpn", "v2ray"}:
+                await show_admin_plans(q.message, q.from_user.id)
+                return
+            try:
+                plan_key = _resolve_admin_plan_ref(service, plan_ref)
+            except RuntimeError:
+                await show_admin_service_plans(q.message, q.from_user.id, service, 0)
+                return
+            await run_blocking(
+                set_sale_plan_enabled, plan_key, parts[3] == "1",
+                service=service, admin_tg_id=q.from_user.id,
+            )
+            refresh_plans(await run_blocking(list_service_sale_plans), service_aware=True)
+            await show_admin_plan_detail(q.message, q.from_user.id, service, plan_key)
+            return
+
         if parts[0] == "admin_plan_add" and len(parts) == 2:
             if not is_admin(q.from_user.id):
                 return
@@ -6551,7 +6579,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 return
             if action == "buy":
-                if not plans_for(service):
+                if not plans_module.on_sale(plans_for(service)):
                     await q.message.edit_text(
                         "⚠️ در حال حاضر هیچ بسته‌ای برای فروش تعریف نشده است.",
                         reply_markup=back_service(service),
@@ -6795,6 +6823,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             if plan_key not in plans_for(service):
                 raise RuntimeError("پلن نامعتبر است")
+            if not plans_for(service)[plan_key].get("enabled", True):
+                await q.message.edit_text(PLAN_DISABLED_TEXT, reply_markup=await main_menu_keyboard(q.from_user.id))
+                return
             identifier = context.user_data.get("selected_identifier", "") if action == "renew" else ""
             if action == "renew" and not identifier:
                 raise RuntimeError("اکانت برای تمدید انتخاب نشده است")
@@ -9457,6 +9488,13 @@ async def start_order_message(message, context, tg_id: int, service: str, action
     if plan_key not in registry:
         raise RuntimeError("پلن نامعتبر است")
     p = registry[plan_key]
+    if not p.get("enabled", True):
+        markup = await main_menu_keyboard(tg_id)
+        if edit and hasattr(message, "edit_text"):
+            await safe_edit_text(message, PLAN_DISABLED_TEXT, reply_markup=markup)
+        else:
+            await message.reply_text(PLAN_DISABLED_TEXT, reply_markup=markup)
+        return
     current_plan_snapshot = plan_snapshot(plan_key, service)
 
     # Gateway orders follow v2.0.4 semantics: an old gateway pending does not

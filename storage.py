@@ -3711,6 +3711,8 @@ def _ensure_plan_columns(conn):
         conn.execute("ALTER TABLE service_sale_plans ADD COLUMN linked INTEGER NOT NULL DEFAULT 0")
     if "max_users" not in cols:
         conn.execute("ALTER TABLE service_sale_plans ADD COLUMN max_users INTEGER NOT NULL DEFAULT 0")
+    if "enabled" not in cols:
+        conn.execute("ALTER TABLE service_sale_plans ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
 
 
 def list_service_sale_plans(service: str | None = None) -> list[dict]:
@@ -3721,7 +3723,7 @@ def list_service_sale_plans(service: str | None = None) -> list[dict]:
         if requested:
             rows = conn.execute(
                 """SELECT service,plan_key,gb,months,days,price_toman,
-                          openvpn_profile,max_users,sort_order,created_at,updated_at
+                          openvpn_profile,max_users,enabled,sort_order,created_at,updated_at
                    FROM service_sale_plans WHERE service=?
                    ORDER BY sort_order,days,gb,price_toman,plan_key""",
                 (requested,),
@@ -3729,7 +3731,7 @@ def list_service_sale_plans(service: str | None = None) -> list[dict]:
         else:
             rows = conn.execute(
                 """SELECT service,plan_key,gb,months,days,price_toman,
-                          openvpn_profile,max_users,sort_order,created_at,updated_at
+                          openvpn_profile,max_users,enabled,sort_order,created_at,updated_at
                    FROM service_sale_plans
                    ORDER BY service,sort_order,days,gb,price_toman,plan_key"""
             ).fetchall()
@@ -3750,13 +3752,42 @@ def get_sale_plan(plan_key: str, service: str = "openvpn") -> dict | None:
     try:
         row = conn.execute(
             """SELECT service,plan_key,gb,months,days,price_toman,
-                      openvpn_profile,max_users,sort_order,created_at,updated_at
+                      openvpn_profile,max_users,enabled,sort_order,created_at,updated_at
                FROM service_sale_plans WHERE service=? AND plan_key=?""",
             (service, str(plan_key)),
         ).fetchone()
         return dict(row) if row else None
     finally:
         conn.close()
+
+
+def set_sale_plan_enabled(plan_key: str, enabled: bool, *, service: str = "openvpn",
+                          admin_tg_id: int = 0) -> dict:
+    """Show or hide one package of one service in the customer sale menus."""
+    service = _sale_plan_service(service)
+    key = str(plan_key or "").strip()
+    with _tx(immediate=True) as conn:
+        _ensure_plan_columns(conn)
+        row = conn.execute(
+            "SELECT * FROM service_sale_plans WHERE service=? AND plan_key=?", (service, key),
+        ).fetchone()
+        if not row:
+            raise ValueError("بسته پیدا نشد")
+        before = dict(row)
+        ts = now_iso()
+        conn.execute(
+            "UPDATE service_sale_plans SET enabled=?,updated_at=? WHERE service=? AND plan_key=?",
+            (int(bool(enabled)), ts, service, key),
+        )
+        if admin_tg_id and bool(before["enabled"]) != bool(enabled):
+            conn.execute(
+                """INSERT INTO admin_audit(admin_tg_id,target_tg_id,action,before_json,after_json,meta_json,created_at)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (int(admin_tg_id), 0, "plan_toggle", _json_dumps(before),
+                 _json_dumps({"enabled": bool(enabled)}),
+                 _json_dumps({"service": service, "plan_key": key}), ts),
+            )
+    return {"service": service, "plan_key": key, "enabled": bool(enabled)}
 
 
 def _ensure_plan_link_column(conn):

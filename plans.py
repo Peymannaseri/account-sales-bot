@@ -149,6 +149,7 @@ def _row_to_plan(row: dict) -> dict:
         "price_toman": int(row["price_toman"]),
         "openvpn_profile": str(row.get("openvpn_profile") or ""),
         "max_users": int(row.get("max_users") or 0),
+        "enabled": bool(row.get("enabled", 1)),
     }
     plan["title"] = _title(plan)
     return plan
@@ -210,6 +211,11 @@ def filter_plans(plans: Mapping, ptype: str | None = None, duration: str | None 
         if (not ptype or plan_type(p) == ptype) and (not duration or duration_key(p) == duration)
     ]
     return [k for k, _ in sorted(matched, key=_plan_order)]
+
+
+def on_sale(plans: Mapping) -> dict:
+    """Packages customers may buy. The full registry still serves existing accounts and orders."""
+    return {k: p for k, p in plans.items() if p.get("enabled", True)}
 
 
 class PlanRegistry(Mapping):
