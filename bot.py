@@ -57,9 +57,10 @@ import plans as plans_module
 from plans import (
     TEST_PLAN, price_rial, gb_to_bytes, plan_snapshot, plans_for, refresh_plans,
     refresh_test_plan, test_plan_enabled, pending_plan_is_stale, snapshot_for_delivery,
-    reload_plan_registries,
+    reload_plan_registries, normalize_gb, parse_volume_gb, volume_text,
 )
 from storage import (
+    reseller_charge,
     list_accounts, upsert_account, has_test, mark_test,
     add_pending, latest_pending_for_user, list_pending_for_user,
     create_reseller_pending,
@@ -712,11 +713,11 @@ def _plan_duration_text(plan: dict) -> str:
 
 def _gb_text(plan: dict, compact: bool = False) -> str:
     """Volume label; 1,000,000 GB is the sentinel for an unlimited OpenVPN package."""
-    gb = int(plan.get("gb") or 0)
+    gb = normalize_gb(plan.get("gb"))
     if gb >= 1_000_000:
         users = int(plan.get("max_users") or 0)
         return "نامحدود" + (f" - {users} کاربره" if users > 0 else "")
-    return f"{gb}GB" if compact else f"{gb:,} GB"
+    return volume_text(gb, "compact" if compact else "latin")
 
 
 def plan_text(key: str, service: str = "openvpn") -> str:
@@ -938,6 +939,14 @@ def render_openvpn_status(info: dict, identifier: str, local: dict) -> str:
     unlimited = bool(_status_plan and int(_status_plan.get("gb") or 0) >= 1_000_000)
     if unlimited:
         quota_gb = 0
+    else:
+        # MB-sized packages: the profile name / rounded quota cannot express them.
+        _small = _status_plan
+        if not _small and (local.get("is_test") or profile == TEST_PLAN.get("openvpn_profile")):
+            _small = TEST_PLAN
+        _small_gb = normalize_gb(_small.get("gb")) if _small else 0
+        if 0 < _small_gb < 1:
+            quota_gb = _small_gb
     usage_available = bool(info.get("usage_available", True))
     used = int(info.get("total_download") or 0) + int(info.get("total_upload") or 0)
     remaining = max(gb_to_bytes(quota_gb) - used, 0) if quota_gb and usage_available else 0
@@ -1282,7 +1291,7 @@ def v2ray_delivery_text(title: str, email: str, gb: int, days: int, sub_url: str
     text = (
         f"{title}\n\n"
         f"👤 <b>نام اکانت</b>\n{text_code_block(email)}"
-        f"📦 {gb} گیگ - {days} روز\n\n"
+        f"📦 {volume_text(gb)} - {days} روز\n\n"
         f"🔗 <b>Subscription</b>\n{text_code_block(sub_url)}"
         "با کپی کردن لینک سابسکریپشن داخل نرم‌افزارهای وی تو ری، می‌توانید همه لوکیشن‌ها را همزمان داشته باشید و "
         "حجم و روز باقی‌مانده اکانت خود را مستقیماً داخل نرم‌افزار مشاهده کنید."
@@ -2862,7 +2871,7 @@ def _admin_plan_list_keyboard(service: str | int, page: int | None = None, page_
     if legacy_trial_row and page == 0:
         trial_state = "✅" if test_plan_enabled() else "⛔"
         rows.append([InlineKeyboardButton(
-            f"🎁 تست | {int(TEST_PLAN.get('gb') or 0)}GB | {int(TEST_PLAN.get('days') or 0)} روز | {trial_state}"[:64],
+            f"🎁 تست | {volume_text(TEST_PLAN.get('gb'), "compact")} | {int(TEST_PLAN.get('days') or 0)} روز | {trial_state}"[:64],
             callback_data="admin_trial_view",
         )])
     for key in keys[start:start + page_size]:
@@ -2900,7 +2909,7 @@ async def show_admin_plans(message, admin_tg_id: int, page: int = 0):
     trial_state = "✅" if test_plan_enabled() else "⛔"
     rows.extend([
         [InlineKeyboardButton(
-            f"🎁 بسته تست | {int(TEST_PLAN.get('gb') or 0)}GB | {trial_state}"[:64],
+            f"🎁 بسته تست | {volume_text(TEST_PLAN.get('gb'), "compact")} | {trial_state}"[:64],
             callback_data="admin_trial_view",
         )],
         [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_tools")],
@@ -2949,7 +2958,7 @@ async def show_admin_trial_detail(message, admin_tg_id: int):
     await message.edit_text(
         "🎁 <b>بسته تست</b>\n\n"
         f"وضعیت: <b>{'✅ فعال' if enabled else '⛔ غیرفعال'}</b>\n"
-        f"حجم: <b>{int(TEST_PLAN.get('gb') or 0):,} GB</b>\n"
+        f"حجم: <b>{volume_text(TEST_PLAN.get('gb'), "latin")}</b>\n"
         f"مدت: <b>{int(TEST_PLAN.get('days') or 0):,} روز</b>\n"
         f"پکیج MikroTik: <code>{html.escape(str(TEST_PLAN.get('openvpn_profile') or ''))}</code>\n\n"
         "🔵 OpenVPN: از همین Profile استفاده می‌کند\n"
@@ -4197,7 +4206,7 @@ async def _uadm_router(update, context, q, parts):
             rows = []
             for key, plan in plans_for(service).items():
                 rows.append([InlineKeyboardButton(
-                    f"{int(plan.get('gb') or 0)}GB / {_plan_duration_text(plan)}"[:60],
+                    f"{volume_text(plan.get('gb'), "compact")} / {_plan_duration_text(plan)}"[:60],
                     callback_data=f"uadm|addc|{tg_id}|{service}|{admin_plan_ref(str(key), service)}")])
             rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=f"uadm|add|{tg_id}")])
             await q.message.edit_text(
@@ -4209,7 +4218,7 @@ async def _uadm_router(update, context, q, parts):
             tg_id, service = int(parts[2]), parts[3]
             plan_key = _resolve_admin_plan_ref(service, parts[4])
             plan = dict(plans_for(service)[plan_key])
-            label = f"{int(plan.get('gb') or 0)}GB / {_plan_duration_text(plan)}"
+            label = f"{volume_text(plan.get('gb'), "compact")} / {_plan_duration_text(plan)}"
             if action == "addc":
                 await q.message.edit_text(
                     admin_rtl_text(
@@ -5438,7 +5447,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await show_admin_trial_detail(q.message, q.from_user.id)
                 return
             labels = {
-                "gb": "حجم جدید تست را به GB ارسال کنید. مثال: 1",
+                "gb": "حجم جدید تست را ارسال کنید. عدد تنها یعنی گیگ. مثال: 1 یا 100MB",
                 "days": "مدت جدید تست را به روز ارسال کنید. مثال: 1 یا 3",
                 "openvpn_profile": "نام دقیق پکیج تست در MikroTik User Manager را ارسال کنید.",
             }
@@ -5507,7 +5516,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["awaiting"] = {"kind": "admin_plan_add", "step": "gb", "service": service}
             steps = 4 if service == "openvpn" else 3
             await q.message.edit_text(
-                f"➕ <b>افزودن بسته {SERVICE_LABEL[service]}</b>\n\n1/{steps} — حجم بسته را به <b>GB</b> ارسال کنید.\nمثال: <code>50</code>" + ("\n\nبرای پلن نامحدود عدد <code>0</code> را بفرستید." if service == "openvpn" else ""),
+                f"➕ <b>افزودن بسته {SERVICE_LABEL[service]}</b>\n\n1/{steps} — حجم بسته را ارسال کنید (عدد تنها یعنی گیگ).\nمثال: <code>50</code> یا <code>500MB</code>" + ("\n\nبرای پلن نامحدود عدد <code>0</code> را بفرستید." if service == "openvpn" else ""),
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 لغو", callback_data=f"admin_plans_service|{service}|0")]]),
             )
@@ -5546,7 +5555,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     created = await run_blocking(
                         create_sale_plan,
                         plan_key=key,
-                        gb=int(draft["gb"]),
+                        gb=draft["gb"],
                         months=int(draft["months"]),
                         price_toman=int(draft["price_toman"]),
                         openvpn_profile=str(draft.get("openvpn_profile") or ""),
@@ -5584,7 +5593,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["admin_plan_draft"] = draft
             context.user_data["awaiting"] = {"kind": "admin_plan_add", "step": "gb", "service": service}
             await q.message.edit_text(
-                f"➕ <b>افزودن بسته {SERVICE_LABEL[service]}</b>\n\n1/{4 if service == 'openvpn' else 3} — حجم بسته را به <b>GB</b> ارسال کنید.",
+                f"➕ <b>افزودن بسته {SERVICE_LABEL[service]}</b>\n\n1/{4 if service == 'openvpn' else 3} — حجم بسته را ارسال کنید (عدد تنها یعنی گیگ).\nمثال: <code>50</code> یا <code>500MB</code>",
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 لغو", callback_data=f"admin_plans_service|{service}|0")]]),
             )
@@ -5610,7 +5619,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await show_admin_service_plans(q.message, q.from_user.id, service, 0)
                 return
             labels = {
-                "gb": "حجم جدید را به GB ارسال کنید. مثال: 50",
+                "gb": "حجم جدید را ارسال کنید. عدد تنها یعنی گیگ. مثال: 50 یا 500MB",
                 "months": "مدت جدید را به ماه ارسال کنید. مثال: 3",
                 "price_toman": "قیمت جدید را به تومان ارسال کنید. مثال: 450000",
                 "openvpn_profile": "نام دقیق پکیج MikroTik را ارسال کنید. حروف بزرگ/کوچک و فاصله‌ها عیناً ذخیره می‌شوند.",
@@ -8327,21 +8336,22 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             raw = value.replace(",", "").replace("٬", "").replace(" ", "")
             try:
-                new_value = int(raw)
+                new_value = parse_volume_gb(value) if field == "gb" else int(raw)
             except Exception:
                 new_value = 0
             maximum = MAX_ADMIN_PLAN_GB if field == "gb" else MAX_ADMIN_TRIAL_DAYS
-            if new_value < 1 or new_value > maximum:
+            if new_value <= 0 or new_value > maximum:
                 context.user_data["awaiting"] = awaiting
-                unit = "GB" if field == "gb" else "روز"
-                await update.message.reply_text(
-                    f"❌ مقدار معتبر نیست. عددی بین 1 و {maximum:,} {unit} ارسال کنید."
-                )
+                bounds = f"1MB و {maximum:,}GB" if field == "gb" else f"1 و {maximum:,} روز"
+                await update.message.reply_text(f"❌ مقدار معتبر نیست. عددی بین {bounds} ارسال کنید.")
                 return
-            old_value = int(TEST_PLAN.get(field) or 0)
-            display_old = f"{old_value:,}"
-            display_new = f"{new_value:,}"
-            label = "حجم (GB)" if field == "gb" else "مدت (روز)"
+            if field == "gb":
+                display_old = volume_text(TEST_PLAN.get(field), "latin")
+                display_new = volume_text(new_value, "latin")
+            else:
+                display_old = f"{int(TEST_PLAN.get(field) or 0):,}"
+                display_new = f"{new_value:,}"
+            label = "حجم" if field == "gb" else "مدت (روز)"
         context.user_data["admin_trial_edit"] = {"field": field, "value": new_value}
         await update.message.reply_text(
             "⚠️ <b>تأیید ویرایش بسته تست</b>\n\n"
@@ -8374,7 +8384,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if step in {"gb", "months", "price_toman"}:
             raw = value.replace(",", "").replace("٬", "").replace(" ", "")
             try:
-                number = int(raw)
+                number = parse_volume_gb(value) if step == "gb" else int(raw)
             except Exception:
                 number = 0
             limits = {
@@ -8385,10 +8395,12 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if step == "gb" and service == "openvpn" and value.strip().lower() in {"0", "نامحدود", "unlimited"}:
                 number = 1_000_000
             minimum, maximum, label = limits[step]
-            if number < minimum or number > maximum:
+            below = number <= 0 if step == "gb" else number < minimum
+            if below or number > maximum:
                 context.user_data["awaiting"] = awaiting
+                lowest = "1MB" if step == "gb" else f"{minimum:,}"
                 await update.message.reply_text(
-                    f"❌ {label} معتبر نیست. عددی بین {minimum:,} و {maximum:,} ارسال کنید."
+                    f"❌ {label} معتبر نیست. عددی بین {lowest} و {maximum:,} ارسال کنید."
                 )
                 return
             draft[step] = number
@@ -8516,7 +8528,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             raw = value.replace(",", "").replace("٬", "").replace(" ", "")
             try:
-                new_value = int(raw)
+                new_value = parse_volume_gb(value) if field == "gb" else int(raw)
             except Exception:
                 new_value = 0
             limits = {
@@ -8525,15 +8537,20 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "price_toman": (1, MAX_ADMIN_PLAN_PRICE_TOMAN),
             }
             minimum, maximum = limits[field]
-            if new_value < minimum or new_value > maximum:
+            below = new_value <= 0 if field == "gb" else new_value < minimum
+            if below or new_value > maximum:
                 context.user_data["awaiting"] = awaiting
-                await update.message.reply_text(f"❌ مقدار معتبر نیست. عددی بین {minimum:,} و {maximum:,} ارسال کنید.")
+                lowest = "1MB" if field == "gb" else f"{minimum:,}"
+                await update.message.reply_text(f"❌ مقدار معتبر نیست. عددی بین {lowest} و {maximum:,} ارسال کنید.")
                 return
-            old_value = int(plan.get(field) or 0)
-            display_old = f"{old_value:,}"
-            display_new = f"{new_value:,}"
+            if field == "gb":
+                display_old = volume_text(plan.get(field), "latin")
+                display_new = volume_text(new_value, "latin")
+            else:
+                display_old = f"{int(plan.get(field) or 0):,}"
+                display_new = f"{new_value:,}"
         context.user_data["admin_plan_edit"] = {"service": service, "plan_key": plan_key, "field": field, "value": new_value}
-        labels = {"gb": "حجم (GB)", "months": "مدت (ماه)", "price_toman": "قیمت (تومان)", "openvpn_profile": "پکیج MikroTik"}
+        labels = {"gb": "حجم", "months": "مدت (ماه)", "price_toman": "قیمت (تومان)", "openvpn_profile": "پکیج MikroTik"}
         await update.message.reply_text(
             "⚠️ <b>تأیید ویرایش بسته</b>\n\n"
             f"{labels[field]}\n"
@@ -8758,11 +8775,11 @@ async def _pick_v2ray_email(xui, custom_username: str):
 
 
 def _vol_phrase(p: dict) -> str:
-    gb = int(p.get("gb") or 0)
+    gb = normalize_gb(p.get("gb"))
     if gb >= 1_000_000:
         users = int(p.get("max_users") or 0)
         return "نامحدود" + (f" - {users} کاربره" if users > 0 else "")
-    return f"{gb} گیگ"
+    return volume_text(gb)
 
 
 async def unique_openvpn_username() -> str:
@@ -9089,7 +9106,7 @@ async def fulfill(
             context,
             "🎁 <b>اکانت تست ساخته شد</b>\n"
             f"سرویس: {SERVICE_LABEL[service]}\n"
-            f"پلن: {p['gb']}GB / {p['days']} روز\n\n"
+            f"پلن: {volume_text(p['gb'], 'compact')} / {p['days']} روز\n\n"
             f"{buyer_info_text(tg_id, buyer_profile)}",
             reply_markup=admin_account_keyboard(service, tg_id, delivery_identifier),
         )
@@ -9851,7 +9868,7 @@ def _assert_delivery_payment_authorized(payload: dict) -> None:
         return
 
     if payment_kind == "reseller_debt":
-        gb = int(payload.get("reseller_gb") or 0)
+        gb = normalize_gb(payload.get("reseller_gb"))
         rate = int(payload.get("reseller_price_per_gb_toman") or 0)
         charge = int(payload.get("reseller_charge_toman") or 0)
         if (
@@ -9862,7 +9879,7 @@ def _assert_delivery_payment_authorized(payload: dict) -> None:
             or int(payload.get("reseller_tg_id") or 0) != int(payload.get("tg_id") or 0)
             or gb <= 0
             or rate <= 0
-            or charge != gb * rate
+            or charge != reseller_charge(gb, rate)
             or gateway_toman != 0
             or amount_rial != 0
             or int(payload.get("wallet_used_toman") or 0) != 0
@@ -10589,7 +10606,7 @@ def _openvpn_monitor_quota_bytes(account: dict, info: dict) -> int:
     plan_key = str(account.get("plan_key") or "")
     plan = plans_for("openvpn").get(plan_key) if plan_key else None
     if plan:
-        return gb_to_bytes(int(plan.get("gb") or 0))
+        return gb_to_bytes(normalize_gb(plan.get("gb")))
     profile = str(info.get("profile") or account.get("profile") or "")
     match = re.search(r"(\d+(?:\.\d+)?)\s*G(?:B)?", profile, re.IGNORECASE)
     if not match:

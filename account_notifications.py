@@ -33,6 +33,13 @@ def _openvpn_state_code(info: dict):
     }.get(normalized)
 
 
+def _volume_warning_bytes(total_bytes: int) -> int:
+    """Packages under 1 GB warn at 20% left instead of right after the first byte."""
+    if 0 < total_bytes < WARNING_REMAINING_BYTES:
+        return total_bytes // 5
+    return WARNING_REMAINING_BYTES
+
+
 def classify_openvpn_status(
     info: dict, *, quota_bytes: int = 0, now: datetime | None = None
 ) -> dict | None:
@@ -69,7 +76,7 @@ def classify_openvpn_status(
     if terminal_state or (state_code != 0 and (volume_expired or time_expired)):
         return {"kind": "expired", "low_volume": volume_expired, "low_time": time_expired}
 
-    low_volume = remaining_bytes is not None and 0 < remaining_bytes <= WARNING_REMAINING_BYTES
+    low_volume = remaining_bytes is not None and 0 < remaining_bytes <= _volume_warning_bytes(int(quota_bytes))
     low_time = seconds_left is not None and 0 < seconds_left <= WARNING_REMAINING_SECONDS
     if low_volume or low_time:
         return {"kind": "warning", "low_volume": low_volume, "low_time": low_time}
@@ -94,7 +101,7 @@ def classify_v2ray_status(status: dict) -> dict | None:
     if not enabled or volume_expired or time_expired:
         return {"kind": "expired", "low_volume": volume_expired, "low_time": time_expired}
 
-    low_volume = total > 0 and 0 < remaining <= WARNING_REMAINING_BYTES
+    low_volume = total > 0 and 0 < remaining <= _volume_warning_bytes(total)
     low_time = expiry_ms > 0 and 0 < remaining_days <= 1.0
     if low_volume or low_time:
         return {"kind": "warning", "low_volume": low_volume, "low_time": low_time}

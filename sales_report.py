@@ -3,6 +3,7 @@ import io
 import json
 from datetime import date, datetime, timedelta, timezone
 
+from plans import volume_text
 from storage import _connect
 
 PERIODS = {
@@ -106,8 +107,8 @@ def build(start: str, end: str, tz, plans: dict | None = None) -> dict:
         plan = plan or (plans or {}).get(item["service"], {}).get(item["plan_key"]) or {}
         price = int(item["base_price_toman"] or 0)
         if plan:
-            gb = int(plan.get("gb") or 0)
-            label = f"{str(gb) + ' گیگ' if gb else 'نامحدود'} / {int(plan.get('days') or 0)} روز"
+            gb = float(plan.get("gb") or 0)
+            label = f"{volume_text(gb) if gb else 'نامحدود'} / {int(plan.get('days') or 0)} روز"
         else:
             label = item["plan_key"] or "نامشخص"
         local = datetime.fromisoformat(item["created_at"]).astimezone(tz)

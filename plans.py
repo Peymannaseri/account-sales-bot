@@ -9,6 +9,7 @@ from storage import (
     initialize_service_sale_plans,
     initialize_trial_plan,
     list_service_sale_plans,
+    normalize_gb,
 )
 
 # v3.0: sale plans are persisted in SQLite and managed from the Telegram admin
@@ -46,6 +47,43 @@ def _parse_positive_int(raw: str, *, field: str, env_name: str, maximum: int | N
     return value
 
 
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫", "01234567890123456789.")
+_VOLUME_RE = re.compile(
+    r"(\d+(?:\.\d+)?|\.\d+)(mb|m|مگابایت|مگ|gb|g|گیگابایت|گیگ)?"
+)
+
+
+def parse_volume_gb(raw) -> int | float:
+    """Read admin input such as ``50``, ``0.5``, ``100MB`` or ``۱۰۰ مگ`` as GB.
+
+    A bare number means GB. Returns 0 for anything unreadable or below 1 MB.
+    """
+    text = str(raw or "").translate(_DIGITS).strip().lower()
+    text = re.sub(r"(?<=\d)[,٬](?=\d{3}(?!\d))", "", text)
+    match = _VOLUME_RE.fullmatch(re.sub(r"[\s\u200c]+", "", text))
+    if not match:
+        return 0
+    number = float(match.group(1))
+    if (match.group(2) or "").startswith(("m", "م")):
+        number /= 1024
+    return normalize_gb(min(number, _MAX_PLAN_GB + 1))
+
+
+def volume_text(gb, unit: str = "fa") -> str:
+    """Human label: below 1 GB in MB. ``unit``: "fa", "latin" or "compact"."""
+    gb = normalize_gb(gb)
+    if 0 < gb < 1:
+        number, suffix = f"{round(gb * 1024)}", ("مگابایت", "MB")
+    else:
+        number = f"{gb:,}" if isinstance(gb, int) else f"{gb:,.2f}".rstrip("0").rstrip(".")
+        suffix = ("گیگ", "GB")
+    if unit == "fa":
+        return f"{number} {suffix[0]}"
+    if unit == "compact":
+        return f"{number.replace(',', '')}{suffix[1]}"
+    return f"{number} {suffix[1]}"
+
+
 def _legacy_env_seed() -> list[dict]:
     """Parse legacy PLAN_* only for the one-time v2 -> v3 migration."""
     result = []
@@ -60,7 +98,9 @@ def _legacy_env_seed() -> list[dict]:
         parts = [part.strip() for part in str(raw_value or "").split("|")]
         if len(parts) != 4:
             raise RuntimeError(f"{env_name} نامعتبر است. فرمت قدیمی درست: GB|DAYS|PRICE_TOMAN|OPENVPN_PROFILE")
-        gb = _parse_positive_int(parts[0], field="GB", env_name=env_name, maximum=_MAX_PLAN_GB)
+        gb = parse_volume_gb(parts[0])
+        if not 0 < gb <= _MAX_PLAN_GB:
+            raise RuntimeError(f"{env_name}: GB معتبر نیست")
         days = _parse_positive_int(parts[1], field="DAYS", env_name=env_name, maximum=_MAX_PLAN_DAYS)
         price = _parse_positive_int(parts[2], field="PRICE_TOMAN", env_name=env_name, maximum=_MAX_PLAN_PRICE_TOMAN)
         profile = parts[3]
@@ -87,14 +127,14 @@ def _legacy_env_seed() -> list[dict]:
 
 
 def _title(plan: dict) -> str:
-    gb = int(plan["gb"])
+    gb = normalize_gb(plan["gb"])
     if gb >= UNLIMITED_PLAN_GB:
         head = "نامحدود"
         users = int(plan.get("max_users") or 0)
         if users > 0:
             head += f" - {users} کاربره"
     else:
-        head = f"{gb} گیگ"
+        head = volume_text(gb)
     months = int(plan.get("months") or 0)
     if months > 0:
         return f"{head} - {months} ماهه"
@@ -103,7 +143,7 @@ def _title(plan: dict) -> str:
 
 def _row_to_plan(row: dict) -> dict:
     plan = {
-        "gb": int(row["gb"]),
+        "gb": normalize_gb(row["gb"]),
         "months": int(row.get("months") or 0),
         "days": int(row["days"]),
         "price_toman": int(row["price_toman"]),
@@ -158,7 +198,7 @@ def plan_durations(plans: Mapping, ptype: str | None = None) -> list[str]:
 def _plan_order(item) -> tuple:
     key, p = item
     return (
-        int(p.get("gb") or 0), int(p.get("max_users") or 0), int(p.get("days") or 0),
+        normalize_gb(p.get("gb")), int(p.get("max_users") or 0), int(p.get("days") or 0),
         int(p.get("price_toman") or 0), str(key).lower(),
     )
 
@@ -266,7 +306,9 @@ def _load_test_plan_seed() -> dict:
     parts = [part.strip() for part in str(raw).split("|")]
     if len(parts) != 3:
         raise RuntimeError("TEST_PLAN نامعتبر است. فرمت درست: GB|DAYS|OPENVPN_PROFILE")
-    gb = _parse_positive_int(parts[0], field="GB", env_name="TEST_PLAN", maximum=_MAX_PLAN_GB)
+    gb = parse_volume_gb(parts[0])
+    if not 0 < gb <= _MAX_PLAN_GB:
+        raise RuntimeError("TEST_PLAN: GB معتبر نیست")
     days = _parse_positive_int(parts[1], field="DAYS", env_name="TEST_PLAN", maximum=_MAX_PLAN_DAYS)
     profile = parts[2]
     if not profile:
@@ -274,7 +316,7 @@ def _load_test_plan_seed() -> dict:
     if len(profile) > 128:
         raise RuntimeError("TEST_PLAN: OPENVPN_PROFILE نباید بیشتر از 128 کاراکتر باشد")
     return {
-        "title": f"{gb} گیگ - {days} روزه",
+        "title": f"{volume_text(gb)} - {days} روزه",
         "gb": gb,
         "months": days // 30 if days % 30 == 0 else 0,
         "days": days,
@@ -318,7 +360,7 @@ TEST_PLAN = TrialPlanRegistry(get_trial_plan(_trial_seed))
 
 def refresh_test_plan(row: dict | None = None):
     fresh = get_trial_plan(_trial_seed) if row is None else dict(row)
-    fresh["title"] = f"{int(fresh['gb'])} گیگ - {int(fresh['days'])} روزه"
+    fresh["title"] = f"{volume_text(fresh['gb'])} - {int(fresh['days'])} روزه"
     fresh["months"] = 0
     fresh["price_toman"] = 0
     TEST_PLAN.replace(fresh)
@@ -349,7 +391,7 @@ def plan_snapshot(plan_key: str, service: str = "openvpn") -> dict:
     return {
         "plan_key": str(plan_key),
         "title": str(p.get("title") or ""),
-        "gb": int(p["gb"]),
+        "gb": normalize_gb(p["gb"]),
         "months": int(p.get("months") or 0),
         "days": int(p["days"]),
         "price_toman": int(p["price_toman"]),
@@ -363,7 +405,7 @@ def plan_signature(plan: dict | None) -> tuple:
         return ()
     try:
         return (
-            int(plan.get("gb") or 0),
+            normalize_gb(plan.get("gb")),
             int(plan.get("days") or 0),
             int(plan.get("price_toman") or 0),
             str(plan.get("openvpn_profile") or ""),
@@ -399,7 +441,7 @@ def snapshot_for_delivery(payload: dict) -> dict:
         months = int(snap.get("months") or (days // 30 if days and days % 30 == 0 else 0))
         return {
             "title": str(snap.get("title") or ""),
-            "gb": int(snap.get("gb") or 0),
+            "gb": normalize_gb(snap.get("gb")),
             "months": months,
             "days": days,
             "price_toman": int(snap.get("price_toman") or 0),

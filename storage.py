@@ -25,6 +25,21 @@ MAX_WALLET_BALANCE_TOMAN = 9_000_000_000_000_000
 MAX_RESELLER_DEBT_TOMAN = 9_000_000_000_000_000
 
 
+def normalize_gb(value) -> int | float:
+    """Plan volume in GB, kept to whole-MB precision (100 MB == 100/1024 GB).
+
+    Whole volumes stay ``int``; only fractional ones become ``float``. SQLite keeps
+    such a value as REAL even in the INTEGER ``gb`` columns, so no migration is needed.
+    """
+    mb = round(float(value or 0) * 1024)
+    return mb // 1024 if mb % 1024 == 0 else mb / 1024
+
+
+def reseller_charge(gb, rate: int) -> int:
+    """Reseller debt for one order in whole Toman."""
+    return int(round(normalize_gb(gb) * int(rate)))
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -3342,7 +3357,7 @@ def create_reseller_pending(authority: str, payload: dict) -> dict:
         raise ValueError("شناسه سفارش ریسلر ناقص است")
     tg_id = _reseller_tg_id(payload.get("tg_id"))
     plan = payload.get("plan_snapshot") if isinstance(payload.get("plan_snapshot"), dict) else {}
-    gb = int(plan.get("gb") or 0)
+    gb = normalize_gb(plan.get("gb"))
     if gb <= 0:
         raise ValueError("حجم بسته ریسلر معتبر نیست")
     if gb >= UNLIMITED_PLAN_GB:  # unlimited plans are not sold to resellers
@@ -3356,7 +3371,7 @@ def create_reseller_pending(authority: str, payload: dict) -> dict:
         rate = int(reseller["price_per_gb_toman"] or 0)
         if rate <= 0:
             raise ValueError("هزینه هر گیگ این ریسلر هنوز توسط مدیر تنظیم نشده است")
-        charge = gb * rate
+        charge = reseller_charge(gb, rate)
         if charge <= 0 or charge > MAX_RESELLER_DEBT_TOMAN:
             raise ValueError("مبلغ بدهی این سفارش معتبر نیست")
         payload.update({
@@ -3398,10 +3413,10 @@ def record_reseller_debt_charge(payload: dict) -> dict:
     payload = dict(payload or {})
     order_id = str(payload.get("order_id") or "").strip()
     reseller_id = int(payload.get("reseller_id") or 0)
-    gb = int(payload.get("reseller_gb") or 0)
+    gb = normalize_gb(payload.get("reseller_gb"))
     rate = int(payload.get("reseller_price_per_gb_toman") or 0)
     charge = int(payload.get("reseller_charge_toman") or 0)
-    if not order_id or reseller_id <= 0 or gb <= 0 or rate <= 0 or charge != gb * rate:
+    if not order_id or reseller_id <= 0 or gb <= 0 or rate <= 0 or charge != reseller_charge(gb, rate):
         raise ValueError("اطلاعات بدهی سفارش ریسلر ناقص یا نامعتبر است")
     operation = f"reseller-order:{order_id}"
     with _tx(immediate=True) as conn:
@@ -3556,12 +3571,12 @@ def _validated_sale_plan(*, service: str = "openvpn", gb: int, months: int,
                          price_toman: int, openvpn_profile: str = "",
                          days: int | None = None) -> dict:
     service = _sale_plan_service(service)
-    gb = int(gb)
+    gb = normalize_gb(gb)
     months = int(months)
     price_toman = int(price_toman)
     profile = str(openvpn_profile or "").strip()
     if gb <= 0 or gb > _MAX_PLAN_GB:
-        raise ValueError(f"حجم بسته باید بین 1 و {_MAX_PLAN_GB:,} گیگ باشد")
+        raise ValueError(f"حجم بسته باید بین 1 مگابایت و {_MAX_PLAN_GB:,} گیگ باشد")
     if months < 0 or months > _MAX_PLAN_MONTHS:
         raise ValueError(f"مدت بسته نامعتبر است")
     if days is None:
@@ -3607,7 +3622,7 @@ def initialize_sale_plans(seed_plans: list[dict] | None = None) -> dict:
                     continue
                 data = _validated_sale_plan(
                     service="openvpn",
-                    gb=int(raw.get("gb") or 0),
+                    gb=normalize_gb(raw.get("gb")),
                     months=int(raw.get("months") or 0),
                     days=int(raw.get("days") or 0),
                     price_toman=int(raw.get("price_toman") or 0),
@@ -3653,7 +3668,7 @@ def initialize_service_sale_plans() -> dict:
                            openvpn_profile,sort_order,created_at,updated_at
                        ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
                     (
-                        service, str(row["plan_key"]), int(row["gb"]),
+                        service, str(row["plan_key"]), normalize_gb(row["gb"]),
                         int(row["months"]), int(row["days"]),
                         int(row["price_toman"]),
                         str(row["openvpn_profile"]) if service == "openvpn" else "",
@@ -3761,7 +3776,7 @@ def create_sale_plan(*, plan_key: str, gb: int, months: int, price_toman: int,
     if copy_to_v2ray and service != "openvpn":
         raise ValueError("کپی هم‌زمان فقط هنگام ساخت بسته OpenVPN مجاز است")
     key = str(plan_key or "").strip()
-    if int(gb) >= UNLIMITED_PLAN_GB and (service != "openvpn" or copy_to_v2ray):
+    if normalize_gb(gb) >= UNLIMITED_PLAN_GB and (service != "openvpn" or copy_to_v2ray):
         raise ValueError("پلن نامحدود فقط برای OpenVPN قابل ثبت است")
     max_users = int(max_users or 0)
     if max_users < 0 or max_users > 20:
@@ -3859,7 +3874,7 @@ def update_sale_plan(plan_key: str, *, field: str, value,
             raise ValueError("بسته پیدا نشد")
         before = dict(row)
         values = {
-            "gb": int(row["gb"]),
+            "gb": normalize_gb(row["gb"]),
             "months": int(row["months"]),
             "days": int(row["days"]),
             "price_toman": int(row["price_toman"]),
@@ -3868,7 +3883,7 @@ def update_sale_plan(plan_key: str, *, field: str, value,
         if field == "openvpn_profile":
             values[field] = str(value or "").strip()
         else:
-            values[field] = int(value)
+            values[field] = normalize_gb(value) if field == "gb" else int(value)
         if field == "months":
             values["days"] = int(values["months"]) * 30
         data = _validated_sale_plan(service=service, **values)
@@ -3939,11 +3954,11 @@ _TRIAL_SETTING_KEY = "trial_plan_v31"
 
 
 def _validated_trial_plan(*, gb: int, days: int, openvpn_profile: str, enabled: bool = True) -> dict:
-    gb = int(gb)
+    gb = normalize_gb(gb)
     days = int(days)
     profile = str(openvpn_profile or "").strip()
     if gb <= 0 or gb > _MAX_PLAN_GB:
-        raise ValueError(f"حجم تست باید بین 1 و {_MAX_PLAN_GB:,} گیگ باشد")
+        raise ValueError(f"حجم تست باید بین 1 مگابایت و {_MAX_PLAN_GB:,} گیگ باشد")
     if days <= 0 or days > _MAX_TRIAL_DAYS:
         raise ValueError(f"مدت تست باید بین 1 و {_MAX_TRIAL_DAYS:,} روز باشد")
     if not profile:
@@ -3964,7 +3979,7 @@ def initialize_trial_plan(seed: dict | None = None) -> dict:
     """Persist the legacy TEST_PLAN exactly once, then make SQLite authoritative."""
     raw_seed = dict(seed or {})
     data = _validated_trial_plan(
-        gb=int(raw_seed.get("gb") or 1),
+        gb=normalize_gb(raw_seed.get("gb") or 1),
         days=int(raw_seed.get("days") or 1),
         openvpn_profile=str(raw_seed.get("openvpn_profile") or "1D-1G-Test"),
         enabled=bool(raw_seed.get("enabled", True)),
@@ -3976,7 +3991,7 @@ def initialize_trial_plan(seed: dict | None = None) -> dict:
             if isinstance(stored, dict):
                 try:
                     return _validated_trial_plan(
-                        gb=int(stored.get("gb") or data["gb"]),
+                        gb=normalize_gb(stored.get("gb") or data["gb"]),
                         days=int(stored.get("days") or data["days"]),
                         openvpn_profile=str(stored.get("openvpn_profile") or data["openvpn_profile"]),
                         enabled=bool(stored.get("enabled", True)),
@@ -4001,7 +4016,7 @@ def get_trial_plan(default: dict | None = None) -> dict:
     if not isinstance(raw, dict):
         raw = fallback
     return _validated_trial_plan(
-        gb=int(raw.get("gb") or fallback.get("gb") or 1),
+        gb=normalize_gb(raw.get("gb") or fallback.get("gb") or 1),
         days=int(raw.get("days") or fallback.get("days") or 1),
         openvpn_profile=str(raw.get("openvpn_profile") or fallback.get("openvpn_profile") or "1D-1G-Test"),
         enabled=bool(raw.get("enabled", fallback.get("enabled", True))),
@@ -4020,18 +4035,21 @@ def update_trial_plan(*, field: str, value, admin_tg_id: int = 0) -> dict:
         if not isinstance(before_raw, dict):
             raise ValueError("تنظیمات اکانت تست نامعتبر است")
         before = _validated_trial_plan(
-            gb=int(before_raw.get("gb") or 0),
+            gb=normalize_gb(before_raw.get("gb")),
             days=int(before_raw.get("days") or 0),
             openvpn_profile=str(before_raw.get("openvpn_profile") or ""),
             enabled=bool(before_raw.get("enabled", True)),
         )
         values = {
-            "gb": int(before["gb"]),
+            "gb": before["gb"],
             "days": int(before["days"]),
             "openvpn_profile": str(before["openvpn_profile"]),
             "enabled": bool(before["enabled"]),
         }
-        values[field] = str(value or "").strip() if field == "openvpn_profile" else int(value)
+        if field == "openvpn_profile":
+            values[field] = str(value or "").strip()
+        else:
+            values[field] = normalize_gb(value) if field == "gb" else int(value)
         after = _validated_trial_plan(**values)
         ts = now_iso()
         conn.execute(
@@ -4056,7 +4074,7 @@ def set_trial_plan_enabled(enabled: bool, *, admin_tg_id: int = 0) -> dict:
         if not isinstance(before_raw, dict):
             raise ValueError("تنظیمات اکانت تست نامعتبر است")
         before = _validated_trial_plan(
-            gb=int(before_raw.get("gb") or 0),
+            gb=normalize_gb(before_raw.get("gb")),
             days=int(before_raw.get("days") or 0),
             openvpn_profile=str(before_raw.get("openvpn_profile") or ""),
             enabled=bool(before_raw.get("enabled", True)),
