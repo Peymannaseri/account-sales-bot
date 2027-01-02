@@ -1,0 +1,27 @@
+name: MikroTik tar
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        run: docker buildx build --platform linux/amd64 --provenance=false --sbom=false --output type=oci,dest=oci.tar .
+
+      - name: Convert to a format RouterOS can import
+        run: skopeo copy oci-archive:oci.tar docker-archive:account-bot.tar:account-sales-bot:latest
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: account-bot
+          path: account-bot.tar
+          retention-days: 7
